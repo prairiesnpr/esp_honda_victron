@@ -1,0 +1,78 @@
+menu "Honda-Victron Bridge Configuration"
+
+    choice BRIDGE_BOARD_TYPE
+        prompt "Target ESP32-C6 Board"
+        default BRIDGE_BOARD_SUPERMINI_C6
+        help
+            Select the ESP32-C6 board hardware. On Seeed XIAO ESP32-C6,
+            GPIO3 enables the RF switch (LOW=enabled) and GPIO14 selects
+            onboard ceramic vs external u.FL antenna.
+
+        config BRIDGE_BOARD_XIAO_C6
+            bool "Seeed Studio XIAO ESP32-C6"
+
+        config BRIDGE_BOARD_SUPERMINI_C6
+            bool "ESP32-C6 SuperMini"
+    endchoice
+
+    config BRIDGE_XIAO_EXTERNAL_ANTENNA
+        bool "XIAO ESP32-C6: Use external u.FL antenna (default: onboard)"
+        depends on BRIDGE_BOARD_XIAO_C6
+        default n
+
+    config BRIDGE_MODBUS_TCP_ENABLE
+        bool "Enable Modbus TCP server (WiFi, port 502)"
+        default y
+
+    config BRIDGE_MODBUS_PORT
+        int "Modbus TCP Server Port"
+        depends on BRIDGE_MODBUS_TCP_ENABLE
+        default 502
+
+    config BRIDGE_MODBUS_RTU_ENABLE
+        bool "Enable Modbus RTU server (UART + MAX3485 auto-direction)"
+        default n
+        help
+            Optional wired RS485 transport to Cerbo GX USB-RS485 adapter.
+            Victron dbus-modbus-client DSE driver probes RTU unit IDs 1 & 10
+            at 19200 and 115200 bps.
+
+    config BRIDGE_MODBUS_RTU_UART_NUM
+        int "Modbus RTU UART port number"
+        depends on BRIDGE_MODBUS_RTU_ENABLE
+        default 1
+
+    config BRIDGE_MODBUS_RTU_TX_GPIO
+        int "Modbus RTU TX GPIO"
+        depends on BRIDGE_MODBUS_RTU_ENABLE
+        default 16
+
+    config BRIDGE_MODBUS_RTU_RX_GPIO
+        int "Modbus RTU RX GPIO"
+        depends on BRIDGE_MODBUS_RTU_ENABLE
+        default 17
+
+    config BRIDGE_MODBUS_RTU_BAUD
+        int "Modbus RTU Baud Rate (19200 or 115200)"
+        depends on BRIDGE_MODBUS_RTU_ENABLE
+        default 19200
+
+    config BRIDGE_MODBUS_UNIT_ID
+        int "Modbus Unit ID"
+        default 1
+
+    config BRIDGE_BLE_IDLE_SCAN_INTERVAL_MS
+        int "Idle BLE scan interval (ms)"
+        default 1000
+        range 500 30000
+
+    config BRIDGE_BLE_IDLE_SCAN_WINDOW_MS
+        int "Idle BLE scan window (ms)"
+        default 100
+        range 15 200
+
+    config BRIDGE_DEFAULT_ADMIN_PASS
+        string "Default Web Config Password (username: admin)"
+        default "bridge"
+
+endmenu

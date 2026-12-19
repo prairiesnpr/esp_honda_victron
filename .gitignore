@@ -1,0 +1,9 @@
+build/
+release/
+sdkconfig
+sdkconfig.old
+managed_components/
+dependencies.lock
+.vscode/settings.json
+__pycache__/
+*.pyc

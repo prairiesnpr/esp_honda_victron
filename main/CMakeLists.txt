@@ -1,0 +1,30 @@
+idf_component_register(
+    SRCS
+        "main.c"
+        "board_hw.c"
+        "app_config.c"
+        "bridge_state.c"
+        "event_log.c"
+        "wifi_mgr.c"
+        "honda_ble.c"
+        "honda_alerts.c"
+        "maint.c"
+        "modbus_dse.c"
+        "web_portal.c"
+        "shelly_rpc.c"
+    INCLUDE_DIRS "."
+    REQUIRES
+        nvs_flash
+        esp_wifi
+        esp_netif
+        esp_event
+        esp_http_server
+        esp_pm
+        app_update
+        driver
+        bt
+        lwip
+        mbedtls
+        json
+        mdns
+)
