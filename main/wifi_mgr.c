@@ -34,6 +34,8 @@ static esp_netif_t *s_ap_netif = NULL;
 static bool s_ap_active = false;
 static bool s_sntp_started = false;
 static int s_connected_prio = 999;
+static volatile bool s_ever_connected = false;  /* STA got IP at least once since boot */
+static volatile bool s_outage_logged = false;
 
 static void start_sntp_once(void)
 {
@@ -101,6 +103,11 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
             }
             bridge_state_unlock();
             s_connected_prio = 999;
+            if (s_ever_connected && !s_outage_logged) {
+                const wifi_event_sta_disconnected_t *d = (const wifi_event_sta_disconnected_t *)data;
+                s_outage_logged = true;
+                event_log_add("WIFI", "Disconnected (reason %d), retrying STA", d ? d->reason : -1);
+            }
         } else if (id == WIFI_EVENT_SCAN_DONE) {
             xEventGroupSetBits(s_ev, BIT_SCAN_DONE);
         } else if (id == WIFI_EVENT_AP_STACONNECTED) {
@@ -131,6 +138,8 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
         strlcpy(bs->ip_str, ip, sizeof(bs->ip_str));
         bs->wifi_rssi = rssi;
         bridge_state_unlock();
+        s_ever_connected = true;
+        s_outage_logged = false;
         start_sntp_once();
         event_log_add("WIFI", "Connected to %s (%s, %d dBm)", ssid, ip, rssi);
         xEventGroupSetBits(s_ev, BIT_GOT_IP);
@@ -294,9 +303,14 @@ static void wifi_mgr_task(void *arg)
                     }
                 }
             }
-            if (!ok) {
+            if (!ok && !s_ever_connected) {
+                /* Boot only: fallback AP for setup if no saved network connects. */
                 start_fallback_ap();
                 xEventGroupWaitBits(s_ev, BIT_RECONNECT, pdTRUE, pdFALSE, pdMS_TO_TICKS(20000));
+            } else if (!ok) {
+                /* Already connected once since boot: stay pure STA and retry promptly. */
+                if (s_ap_active) stop_fallback_ap();
+                xEventGroupWaitBits(s_ev, BIT_RECONNECT, pdTRUE, pdFALSE, pdMS_TO_TICKS(2000));
             }
         } else {
             /* Recompute current priority by SSID (list may have been reordered). */

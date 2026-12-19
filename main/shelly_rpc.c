@@ -14,6 +14,7 @@
 #include "esp_mac.h"
 #include "esp_timer.h"
 #include "esp_netif.h"
+#include "esp_event.h"
 #include "cJSON.h"
 #include "mdns.h"
 
@@ -51,6 +52,8 @@ static bool s_last_eco;
 static bool s_mdns_ok;
 static bool s_mdns_sta_up;
 static bool s_mdns_logged;
+static volatile bool s_mdns_got_ip_once;
+static volatile bool s_mdns_reannounce;
 
 /* ---------------------------------------------------------------- identity */
 
@@ -636,6 +639,29 @@ static void mdns_sync_sta(void)
     }
 }
 
+/* Track STA IP acquisitions so a reconnect can trigger an mDNS re-announce. */
+static void shelly_ip_event_handler(void *arg, esp_event_base_t base, int32_t id, void *data)
+{
+    (void)arg; (void)base; (void)id; (void)data;
+    if (s_mdns_got_ip_once) {
+        s_mdns_reannounce = true;
+    } else {
+        s_mdns_got_ip_once = true;
+    }
+}
+
+/* Re-announce _shelly._tcp after a WiFi reconnect so dbus-shelly rediscovers us
+ * even if it gave up while we were offline. */
+static void mdns_reannounce_if_pending(void)
+{
+    if (!s_mdns_reannounce || !s_mdns_ok || !s_mdns_sta_up) return;
+    esp_netif_t *sta = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+    if (!sta) return;
+    s_mdns_reannounce = false;
+    esp_err_t e = mdns_netif_action(sta, MDNS_EVENT_ANNOUNCE_IP4);
+    event_log_add("SHELLY", "mDNS re-announce after WiFi reconnect: %s", esp_err_to_name(e));
+}
+
 /* ---------------------------------------------------------------- monitor */
 
 static void shelly_monitor_task(void *arg)
@@ -654,6 +680,7 @@ static void shelly_monitor_task(void *arg)
             notify_switch(0, eco);
         }
         mdns_sync_sta();
+        mdns_reannounce_if_pending();
         if (++prune_tick >= 10) {
             prune_tick = 0;
             xSemaphoreTake(s_mtx, portMAX_DELAY);
@@ -696,6 +723,7 @@ esp_err_t shelly_rpc_init(void)
     s_mtx = xSemaphoreCreateMutex();
     if (!s_mtx) return ESP_ERR_NO_MEM;
     shelly_identity_init();
+    esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, &shelly_ip_event_handler, NULL);
     mdns_start();
     if (xTaskCreate(shelly_monitor_task, "shelly_mon", 4096, NULL, 3, NULL) != pdPASS) {
         ESP_LOGW(TAG, "monitor task create failed");
