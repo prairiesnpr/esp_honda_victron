@@ -15,14 +15,25 @@ Thanks to https://github.com/ksanislo/honda_generator for documenting the Honda 
 
 ## Screenshots
 
-![GX Generator tile showing Stopped, the Autostart toggle, and the Manual Start button](docs/images/gx-generator.png)
-*GX Generator tile: the Honda appears as a generator with the Autostart toggle and Manual Start button.*
+<img src="docs/images/gx-generator.png" width="720" alt="GX overview showing the Generator tile Running, Manually started, with the Autostart toggle and Manual Stop button">
 
-![GX Switch pane with the EU3200i Honda Eco toggle and Honda Stop button](docs/images/gx-switches.png)
+*GX overview: the Honda running, shown as a generator with the Autostart toggle and **Manual Stop** button.*
+
+<img src="docs/images/gx-switches.png" width="720" alt="GX Switch pane with the EU3200i Honda Eco toggle and Honda Stop button">
+
 *GX Switch pane: **Honda Eco** toggle and **Honda Stop** button on the EU3200i card.*
 
-![GX Tanks view showing the Fuel tank level](docs/images/gx-fuel-tank.png)
+<img src="docs/images/gx-fuel-tank.png" width="720" alt="GX Tanks view showing the Fuel tank level">
+
 *GX Tanks view: the generator fuel level reported as **Fuel tank**.*
+
+<img src="docs/images/gx-devices.png" width="720" alt="GX Settings, Devices list showing the EU3200i Running at 29 W and Fuel tank (26)">
+
+*GX **Settings → Devices**: the EU3200i genset (Running, 29 W) and its **Fuel tank** listed alongside the other devices.*
+
+<img src="docs/images/gx-genset-device.png" width="720" alt="GX EU3200i genset device page showing run time, control status, genset status, and AC Phase L1 127 V, 0.4 A, 29 W">
+
+*GX **EU3200i** genset page: run time, control and genset status, error codes, and live AC voltage, current, and power.*
 
 ## Hardware
 
