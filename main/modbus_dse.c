@@ -5,6 +5,7 @@
 #include "honda_alerts.h"
 #include "maint.h"
 #include <string.h>
+#include <stdio.h>
 #include <errno.h>
 #include <math.h>
 #include "freertos/FreeRTOS.h"
@@ -279,12 +280,26 @@ static int process_modbus_tcp(const uint8_t *req, int req_len, uint8_t *resp)
     return 7 + out_pdu;
 }
 
+typedef struct {
+    int fd;
+    uint8_t rx[520];
+    int rx_len;
+    char peer[16];
+} modbus_client_t;
+
+static void modbus_client_close(modbus_client_t *c)
+{
+    if (c->fd >= 0) close(c->fd);
+    c->fd = -1;
+    c->rx_len = 0;
+}
+
 static void modbus_tcp_task(void *arg)
 {
     (void)arg;
     int srv = -1;
-    int clients[MAX_MODBUS_CLIENTS];
-    for (int i = 0; i < MAX_MODBUS_CLIENTS; i++) clients[i] = -1;
+    static modbus_client_t clients[MAX_MODBUS_CLIENTS];
+    for (int i = 0; i < MAX_MODBUS_CLIENTS; i++) { clients[i].fd = -1; clients[i].rx_len = 0; }
 
     while (1) {
         if (srv < 0) {
@@ -311,9 +326,9 @@ static void modbus_tcp_task(void *arg)
         int maxfd = srv;
         uint32_t active = 0;
         for (int i = 0; i < MAX_MODBUS_CLIENTS; i++) {
-            if (clients[i] >= 0) {
-                FD_SET(clients[i], &rfds);
-                if (clients[i] > maxfd) maxfd = clients[i];
+            if (clients[i].fd >= 0) {
+                FD_SET(clients[i].fd, &rfds);
+                if (clients[i].fd > maxfd) maxfd = clients[i].fd;
                 active++;
             }
         }
@@ -330,32 +345,83 @@ static void modbus_tcp_task(void *arg)
             socklen_t clilen = sizeof(cli);
             int fd = accept(srv, (struct sockaddr *)&cli, &clilen);
             if (fd >= 0) {
+                char peer[16] = "?";
+                inet_ntoa_r(cli.sin_addr, peer, sizeof(peer));
                 int keep = 1;
                 setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &keep, sizeof(keep));
+                int idle = 30, intvl = 10, cnt = 3;
+                setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
+                setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &intvl, sizeof(intvl));
+                setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &cnt, sizeof(cnt));
                 int nodelay = 1;
                 setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
-                int placed = 0;
+                int slot = -1;
                 for (int i = 0; i < MAX_MODBUS_CLIENTS; i++) {
-                    if (clients[i] < 0) { clients[i] = fd; placed = 1; break; }
+                    if (clients[i].fd < 0) { slot = i; break; }
                 }
-                if (!placed) { close(clients[0]); clients[0] = fd; }
+                if (slot < 0) {
+                    slot = 0;
+                    event_log_add("MODBUS", "Client %s evicted (table full)", clients[0].peer);
+                    modbus_client_close(&clients[0]);
+                }
+                clients[slot].fd = fd;
+                clients[slot].rx_len = 0;
+                strlcpy(clients[slot].peer, peer, sizeof(clients[slot].peer));
+                event_log_add("MODBUS", "Client %s connected", peer);
             }
         }
 
-        uint8_t rx[260], tx[260];
+        uint8_t tx[260];
         for (int i = 0; i < MAX_MODBUS_CLIENTS; i++) {
-            int fd = clients[i];
-            if (fd < 0 || !FD_ISSET(fd, &rfds)) continue;
-            int n = recv(fd, rx, sizeof(rx), 0);
-            if (n <= 0) { close(fd); clients[i] = -1; continue; }
-            int off = 0;
-            while (off + 6 <= n) {
-                uint16_t mbap_len = ((uint16_t)rx[off + 4] << 8) | rx[off + 5];
+            modbus_client_t *c = &clients[i];
+            if (c->fd < 0 || !FD_ISSET(c->fd, &rfds)) continue;
+            int space = (int)sizeof(c->rx) - c->rx_len;
+            if (space <= 0) {
+                event_log_add("MODBUS", "Client %s rx buffer full, closing", c->peer);
+                modbus_client_close(c);
+                continue;
+            }
+            int n = recv(c->fd, c->rx + c->rx_len, space, 0);
+            if (n <= 0) {
+                if (n == 0) {
+                    event_log_add("MODBUS", "Client %s disconnected (%s)", c->peer, "EOF");
+                } else {
+                    char why[24];
+                    snprintf(why, sizeof(why), "errno=%d", errno);
+                    event_log_add("MODBUS", "Client %s disconnected (%s)", c->peer, why);
+                }
+                modbus_client_close(c);
+                continue;
+            }
+            c->rx_len += n;
+
+            while (c->rx_len >= 6) {
+                uint16_t mbap_len = ((uint16_t)c->rx[4] << 8) | c->rx[5];
                 int frame_len = 6 + mbap_len;
-                if (frame_len < 8 || off + frame_len > n) break;
-                int tlen = process_modbus_tcp(rx + off, frame_len, tx);
-                if (tlen > 0) send(fd, tx, tlen, 0);
-                off += frame_len;
+                if (mbap_len < 2 || mbap_len > 254) {
+                    event_log_add("MODBUS", "Client %s bad MBAP len %u, closing",
+                                  c->peer, (unsigned)mbap_len);
+                    modbus_client_close(c);
+                    break;
+                }
+                if (c->rx_len < frame_len) break; /* partial frame: keep for next recv */
+                int tlen = process_modbus_tcp(c->rx, frame_len, tx);
+                if (tlen > 0) {
+                    int sent = 0;
+                    while (sent < tlen) {
+                        int w = send(c->fd, tx + sent, tlen - sent, 0);
+                        if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) continue;
+                        if (w <= 0) break;
+                        sent += w;
+                    }
+                    if (sent < tlen) {
+                        event_log_add("MODBUS", "Client %s send error (errno=%d), closing", c->peer, errno);
+                        modbus_client_close(c);
+                        break;
+                    }
+                }
+                memmove(c->rx, c->rx + frame_len, c->rx_len - frame_len);
+                c->rx_len -= frame_len;
             }
         }
     }
