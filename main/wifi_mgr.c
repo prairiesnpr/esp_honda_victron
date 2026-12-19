@@ -190,7 +190,7 @@ static bool try_connect_entry(const wifi_net_cfg_t *e, int prio)
     EventBits_t b = xEventGroupWaitBits(s_ev, BIT_GOT_IP | BIT_DISCONN, pdFALSE, pdFALSE, pdMS_TO_TICKS(12000));
     if (b & BIT_GOT_IP) {
         s_connected_prio = prio;
-        esp_wifi_set_ps(WIFI_PS_MAX_MODEM);
+        esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
         stop_fallback_ap();
         return true;
     }
@@ -351,7 +351,7 @@ esp_err_t wifi_mgr_start(void)
     ESP_ERROR_CHECK(esp_wifi_set_storage(WIFI_STORAGE_RAM));
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
     ESP_ERROR_CHECK(esp_wifi_start());
-    ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_MAX_MODEM));
+    ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_MIN_MODEM));
 
     xTaskCreate(dns_captive_task, "dns_cap", 4096, NULL, 3, NULL);
     xTaskCreate(wifi_mgr_task, "wifi_mgr", 8192, NULL, 4, NULL);

@@ -5,7 +5,6 @@
 #include "honda_alerts.h"
 #include "maint.h"
 #include <string.h>
-#include <stdlib.h>
 #include <errno.h>
 #include <math.h>
 #include "freertos/FreeRTOS.h"
@@ -49,17 +48,6 @@ static const char *TAG = "modbus_dse";
 #define MAX_MODBUS_CLIENTS     4
 
 static uint32_t s_fallback_serial = 3200001;
-
-static uint32_t parse_serial_u32(const char *serial)
-{
-    if (serial && serial[0] != '\0') {
-        const char *dash = strchr(serial, '-');
-        const char *digits = dash ? (dash + 1) : serial;
-        unsigned long v = strtoul(digits, NULL, 10);
-        if (v > 0) return (uint32_t)v;
-    }
-    return s_fallback_serial;
-}
 
 /* DSE4xxx alarm table: alarm id 4096+i lives in reg 2049 + i/4.
  * Within a register the first alarm (i%4 == 0) is the top nibble (bits 15..12),
@@ -108,7 +96,10 @@ static uint16_t read_dse_alarm_reg(uint16_t addr, const bridge_state_t *st)
 static uint16_t read_dse_reg(uint16_t addr, const bridge_state_t *st)
 {
     bool running = st->honda_connected && st->engine_running;
-    uint32_t serial32 = parse_serial_u32(st->serial);
+    /* Keep the DSE serial constant (ESP32 WiFi MAC-derived) so Venus OS sees one
+     * genset across boots and BLE connect/disconnect; st->serial changes when
+     * the Honda connects. */
+    uint32_t serial32 = s_fallback_serial;
     uint32_t op_secs = st->runtime_hours * 3600u;
     int32_t power_w = running ? (int32_t)st->power_watts : 0;
     uint32_t l1_v_x10 = running ? ((uint32_t)st->voltage_v * 10u) : 0u;
@@ -341,6 +332,8 @@ static void modbus_tcp_task(void *arg)
             if (fd >= 0) {
                 int keep = 1;
                 setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &keep, sizeof(keep));
+                int nodelay = 1;
+                setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
                 int placed = 0;
                 for (int i = 0; i < MAX_MODBUS_CLIENTS; i++) {
                     if (clients[i] < 0) { clients[i] = fd; placed = 1; break; }
