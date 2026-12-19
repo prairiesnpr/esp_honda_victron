@@ -2,9 +2,9 @@
 
 ESP32-C6 firmware that connects to a Honda EU3200i generator over Bluetooth LE and presents it to a stock Victron GX device (Cerbo GX or similar, Venus OS) as a Deep Sea Electronics DSE 4620 generator controller over Modbus TCP. The GX then shows the Honda's run state, output power, voltage, current, fuel level, run hours and alerts, and can stop it.
 
-The generator has no remote start. The bridge can only stop it and switch Eco mode on or off. Starting is still done with the pull cord.
+Built with plain ESP-IDF and NimBLE.
 
-Built with plain ESP-IDF and NimBLE. No ESPHome or Arduino.
+Thanks to https://github.com/ksanislo/honda_generator for documenting the Honda protocol.
 
 ## Features
 
