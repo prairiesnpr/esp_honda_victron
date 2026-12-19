@@ -8,6 +8,7 @@
 #include "freertos/task.h"
 #include "freertos/event_groups.h"
 #include "esp_wifi.h"
+#include "esp_coexist.h"
 #include "esp_event.h"
 #include "esp_netif.h"
 #include "esp_sntp.h"
@@ -146,6 +147,13 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
     }
 }
 
+/* Keep STA on 802.11b/g/n (no 11ax); re-applied after every mode change. */
+static void apply_sta_protocol(void)
+{
+    esp_err_t err = esp_wifi_set_protocol(WIFI_IF_STA, WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N);
+    if (err != ESP_OK) ESP_LOGW(TAG, "set STA protocol b/g/n failed: %s", esp_err_to_name(err));
+}
+
 static void start_fallback_ap(void)
 {
     if (s_ap_active) return;
@@ -159,6 +167,7 @@ static void start_fallback_ap(void)
         },
     };
     esp_wifi_set_mode(WIFI_MODE_APSTA);
+    apply_sta_protocol();
     esp_wifi_set_config(WIFI_IF_AP, &ap_cfg);
     s_ap_active = true;
     bridge_state_lock();
@@ -175,6 +184,7 @@ static void stop_fallback_ap(void)
 {
     if (!s_ap_active) return;
     esp_wifi_set_mode(WIFI_MODE_STA);
+    apply_sta_protocol();
     s_ap_active = false;
     bridge_state_lock();
     bridge_state_ptr()->ap_mode = false;
@@ -189,7 +199,7 @@ static bool try_connect_entry(const wifi_net_cfg_t *e, int prio)
     strlcpy((char *)wc.sta.ssid, e->ssid, sizeof(wc.sta.ssid));
     strlcpy((char *)wc.sta.password, e->pass, sizeof(wc.sta.password));
     wc.sta.threshold.authmode = (e->pass[0] == '\0') ? WIFI_AUTH_OPEN : WIFI_AUTH_WPA2_PSK;
-    wc.sta.listen_interval = 10;
+    wc.sta.listen_interval = 1;  /* wake every beacon (~102 ms) for Cerbo 802.11bg AP */
 
     xEventGroupClearBits(s_ev, BIT_GOT_IP | BIT_DISCONN);
     esp_wifi_disconnect();
@@ -365,6 +375,9 @@ esp_err_t wifi_mgr_start(void)
     ESP_ERROR_CHECK(esp_wifi_set_storage(WIFI_STORAGE_RAM));
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
     ESP_ERROR_CHECK(esp_wifi_start());
+    apply_sta_protocol();
+    esp_err_t coex_err = esp_coex_preference_set(ESP_COEX_PREFER_WIFI);
+    if (coex_err != ESP_OK) ESP_LOGW(TAG, "coex prefer WiFi failed: %s", esp_err_to_name(coex_err));
     ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_MIN_MODEM));
 
     xTaskCreate(dns_captive_task, "dns_cap", 4096, NULL, 3, NULL);
