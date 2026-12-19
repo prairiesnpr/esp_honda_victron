@@ -876,6 +876,8 @@ esp_err_t web_portal_start(void)
     cfg.max_uri_handlers = 24;
     cfg.uri_match_fn = httpd_uri_match_wildcard;
     cfg.lru_purge_enable = true;
+    cfg.max_open_sockets = 9;
+    cfg.keep_alive_enable = true;
     cfg.stack_size = 6144;
     cfg.recv_wait_timeout = 30;
     httpd_handle_t srv = NULL;

@@ -711,7 +711,7 @@ esp_err_t shelly_rpc_register(httpd_handle_t server)
     s_server = server;
     const httpd_uri_t shelly = { .uri = "/shelly", .method = HTTP_GET, .handler = handle_shelly_info };
     const httpd_uri_t rpc_post = { .uri = "/rpc", .method = HTTP_POST, .handler = handle_rpc_post };
-    const httpd_uri_t rpc_ws = { .uri = "/rpc", .method = HTTP_GET, .handler = handle_ws, .is_websocket = true };
+    const httpd_uri_t rpc_ws = { .uri = "/rpc", .method = HTTP_GET, .handler = handle_ws, .is_websocket = true, .handle_ws_control_frames = true };
     const httpd_uri_t rpc_get = { .uri = "/rpc/*", .method = HTTP_GET, .handler = handle_rpc_get };
     esp_err_t e = ESP_OK;
     e |= httpd_register_uri_handler(server, &shelly);

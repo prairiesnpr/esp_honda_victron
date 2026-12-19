@@ -47,3 +47,6 @@ CONFIG_ESP_SYSTEM_EVENT_TASK_STACK_SIZE=4096
 
 # WebSocket support for Shelly Gen2+ RPC (/rpc) used by Venus OS dbus-shelly
 CONFIG_HTTPD_WS_SUPPORT=y
+
+# Sockets: httpd (3 internal + clients) + Modbus TCP + mDNS need headroom above the default 10
+CONFIG_LWIP_MAX_SOCKETS=16
