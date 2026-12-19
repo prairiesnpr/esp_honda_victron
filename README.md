@@ -38,16 +38,16 @@ Built with ESP-IDF v5.4.
 idf.py set-target esp32c6
 idf.py menuconfig
 idf.py build
-idf.py -p 'port' flash
+idf.py -p <port> flash
 ```
 
 ## Setup and usage
 
 ### 1. Connect the bridge to WiFi
-1. Power the ESP32 over USB 
-2. On first boot (or whenever no saved network is reachable), it starts an open WiFi network named `Honda-Victron-Bridge`. Connect to the webpage at the device's IP.
-4. Under **Settings**, add the WiFi network your GX is on — either your normal WiFi or the Cerbo GX's built-in WiFi access point.
-5. Change the default admin password (`admin` / `bridge`) under **Settings**.
+1. Power the ESP32 over USB.
+2. On first boot (or whenever no saved network is reachable), it starts an open WiFi network named `Honda-Victron-Bridge`. Connect to it and open `http://192.168.4.1/`.
+3. Under **Settings**, add the WiFi network your GX is on — either your normal WiFi or the Cerbo GX's built-in WiFi access point.
+4. Change the default admin password (`admin` / `bridge`) under **Settings**.
 
 ### 2. Pair the generator (Bluetooth)
 1. Start the generator, you have 30 seconds to pair the device.
@@ -55,7 +55,7 @@ idf.py -p 'port' flash
 
 ### 3. Add to the Victron GX
 Both integrations are built into stock Venus OS; nothing needs to be installed on the GX.
-1. **Shelly:** Go to **Settings → Integrations → Shelly Devices** (tap **Refresh** if needed). The bridge should auto-discover and display its IP address. Enable both channels so **Honda Eco** and **Honda Stop** appear in the Switch panel.
+1. **Shelly:** Go to **Settings → Integrations → Shelly Devices** (tap **Refresh** if needed). The bridge should auto-discover and display its IP address. Enable both channels so **Honda Eco** and **Honda Stop** appear in the Switch pane.
 2. **Modbus:** Take that IP address from Shelly Devices and add it under **Settings → Integrations → Modbus Devices** (port `502`, unit ID `1`). The generator will then appear under **Settings → Devices → Genset**.
 
 ### 4. Everyday use
@@ -78,4 +78,4 @@ While asleep the bridge is offline on the GX until the generator runs again. You
 
 ## Disclaimer
 
-This was a heavily vibecoded project, it's tested and works on my setup, your result may vary.
+This was a heavily vibecoded project, it's tested and works on my setup, your results may vary.
