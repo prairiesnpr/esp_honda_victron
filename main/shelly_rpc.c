@@ -17,6 +17,7 @@
 #include "esp_event.h"
 #include "cJSON.h"
 #include "mdns.h"
+#include "sdkconfig.h"
 
 #include "bridge_state.h"
 #include "event_log.h"
@@ -620,8 +621,18 @@ static esp_err_t handle_ws(httpd_req_t *req)
 }
 
 
+#if CONFIG_BRIDGE_NET_USB_NIC
+#define NET_IFKEY   "USB_NIC"
+#define NET_NAME    "USB NIC"
+#else
+#define NET_IFKEY   "WIFI_STA_DEF"
+#define NET_NAME    "WiFi"
+#endif
+
 /* Predefined STA handling only enables mDNS on events after mdns_init(), so drive it
- * from the WiFi state: enable when connected, disable when disconnected. */
+ * from the WiFi state: enable when connected, disable when disconnected.
+ * On the USB NIC transport the custom netif is registered with mDNS and enabled
+ * once at start (bridge_state marks the link up). */
 static void mdns_sync_sta(void)
 {
     if (!s_mdns_ok) return;
@@ -629,13 +640,13 @@ static void mdns_sync_sta(void)
     bridge_state_snapshot(&bs);
     bool up = bs.wifi_connected && !bs.ap_mode;
     if (up == s_mdns_sta_up) return;
-    esp_netif_t *sta = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+    esp_netif_t *sta = esp_netif_get_handle_from_ifkey(NET_IFKEY);
     if (!sta) return;
     esp_err_t e = mdns_netif_action(sta, up ? MDNS_EVENT_ENABLE_IP4 : MDNS_EVENT_DISABLE_IP4);
     if (e == ESP_OK) s_mdns_sta_up = up;
     if (!s_mdns_logged || e != ESP_OK) {
         s_mdns_logged = true;
-        event_log_add("SHELLY", "mDNS %s on WiFi: %s", up ? "enable" : "disable", esp_err_to_name(e));
+        event_log_add("SHELLY", "mDNS %s on %s: %s", up ? "enable" : "disable", NET_NAME, esp_err_to_name(e));
     }
 }
 
@@ -655,11 +666,11 @@ static void shelly_ip_event_handler(void *arg, esp_event_base_t base, int32_t id
 static void mdns_reannounce_if_pending(void)
 {
     if (!s_mdns_reannounce || !s_mdns_ok || !s_mdns_sta_up) return;
-    esp_netif_t *sta = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+    esp_netif_t *sta = esp_netif_get_handle_from_ifkey(NET_IFKEY);
     if (!sta) return;
     s_mdns_reannounce = false;
     esp_err_t e = mdns_netif_action(sta, MDNS_EVENT_ANNOUNCE_IP4);
-    event_log_add("SHELLY", "mDNS re-announce after WiFi reconnect: %s", esp_err_to_name(e));
+    event_log_add("SHELLY", "mDNS re-announce after %s reconnect: %s", NET_NAME, esp_err_to_name(e));
 }
 
 /* ---------------------------------------------------------------- monitor */
@@ -725,6 +736,15 @@ esp_err_t shelly_rpc_init(void)
     shelly_identity_init();
     esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, &shelly_ip_event_handler, NULL);
     mdns_start();
+#if CONFIG_BRIDGE_NET_USB_NIC
+    if (s_mdns_ok) {
+        esp_netif_t *usb = esp_netif_get_handle_from_ifkey(NET_IFKEY);
+        if (usb) {
+            esp_err_t re = mdns_register_netif(usb);
+            if (re != ESP_OK) ESP_LOGW(TAG, "mdns_register_netif(USB NIC) failed: %s", esp_err_to_name(re));
+        }
+    }
+#endif
     if (xTaskCreate(shelly_monitor_task, "shelly_mon", 4096, NULL, 3, NULL) != pdPASS) {
         ESP_LOGW(TAG, "monitor task create failed");
     }

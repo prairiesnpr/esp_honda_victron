@@ -45,12 +45,25 @@ Powered over USB. Tested with a Honda EU3200i (`EBKJ`).
 
 Built with ESP-IDF v5.4.
 
+ESP32-C6 (WiFi only):
+
 ```bash
 idf.py set-target esp32c6
-idf.py menuconfig
 idf.py build
 idf.py -p <port> flash
 ```
+
+ESP32-S3 (defaults to USB NIC / CDC-ECM; `idf.py menuconfig` -> Honda-Victron Bridge Configuration -> Network transport to switch to WiFi):
+
+```bash
+idf.py set-target esp32s3
+idf.py build
+idf.py -p <port> flash
+```
+
+When switching targets, run `idf.py fullclean` first (or delete `sdkconfig`) so the target-specific defaults apply.
+
+The web UI header shows the running firmware: git commit, build date/time, OTA partition, chip and transport.
 
 ## Setup and usage
 

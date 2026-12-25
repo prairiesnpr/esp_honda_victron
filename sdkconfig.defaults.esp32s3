@@ -1,0 +1,13 @@
+# ESP32-S3: default transport is USB NIC (CDC-ECM); WiFi selectable in menuconfig.
+# The USB OTG peripheral (GPIO19/20) is used by the USB NIC, so the console goes to UART0.
+CONFIG_ESP_CONSOLE_UART_DEFAULT=y
+
+# Board: ESP32-S3 SuperMini
+CONFIG_BRIDGE_BOARD_SUPERMINI_S3=y
+CONFIG_BRIDGE_NET_USB_NIC=y
+
+# TinyUSB CDC-ECM (Venus OS on the Cerbo GX G2 has cdc_ether, not cdc_ncm)
+CONFIG_TINYUSB_NET_MODE_ECM_RNDIS=y
+
+# Do not append a DNS server to DHCP offers, so the Cerbo never uses the bridge as DNS.
+CONFIG_LWIP_DHCPS_ADD_DNS=n

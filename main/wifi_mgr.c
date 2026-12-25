@@ -1,4 +1,5 @@
 #include "wifi_mgr.h"
+#include "storage_sleep.h"
 #include "app_config.h"
 #include "bridge_state.h"
 #include "event_log.h"
@@ -246,38 +247,6 @@ static int best_visible_network(const wifi_net_cfg_t *nets, int n, int limit)
 
 static const char *snap_ssid(void);
 
-static void enter_storage_deep_sleep(uint16_t wake_min)
-{
-    if (wake_min < 1) wake_min = 1;
-    event_log_add("PWR", "Storage sleep: no Honda seen; waking in %u min for BLE scan", (unsigned)wake_min);
-    ESP_LOGI(TAG, "Entering storage deep sleep for %u min", (unsigned)wake_min);
-    vTaskDelay(pdMS_TO_TICKS(200));
-    esp_wifi_stop();
-    esp_sleep_enable_timer_wakeup((uint64_t)wake_min * 60ULL * 1000000ULL);
-    esp_deep_sleep_start();
-}
-
-static void check_storage_sleep(const app_config_t *cfg, int wifi_count)
-{
-    if (!cfg->storage.enabled || !cfg->gen.configured || wifi_count == 0) return;
-
-    bridge_state_t snap;
-    bridge_state_snapshot(&snap);
-    if (snap.honda_connected || snap.engine_running || snap.ota_in_progress ||
-        snap.ui_scan_active || snap.ap_clients > 0) {
-        return;
-    }
-
-    int64_t now_ms = esp_timer_get_time() / 1000;
-    int64_t idle_ms = now_ms - snap.last_honda_seen_ms;
-    int64_t limit_ms = (int64_t)cfg->storage.idle_min * 60LL * 1000LL;
-    if (limit_ms < 60000LL) limit_ms = 60000LL;
-
-    if (idle_ms >= limit_ms) {
-        enter_storage_deep_sleep(cfg->storage.wake_min);
-    }
-}
-
 static void wifi_mgr_task(void *arg)
 {
     (void)arg;
@@ -289,7 +258,7 @@ static void wifi_mgr_task(void *arg)
         wifi_net_cfg_t nets[APP_MAX_WIFI_NETS];
         int n = collect_sorted_wifi(&cfg, nets);
 
-        check_storage_sleep(&cfg, n);
+        storage_sleep_check(true);
 
         if (n == 0) {
             start_fallback_ap();

@@ -1,0 +1,7 @@
+# ESP32-C6: WiFi transport only.
+# USB Serial/JTAG console (native USB on XIAO ESP32-C6 & SuperMini)
+CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
+
+# Board: ESP32-C6 SuperMini (Amazon)
+CONFIG_BRIDGE_BOARD_SUPERMINI_C6=y
+CONFIG_BRIDGE_NET_WIFI=y

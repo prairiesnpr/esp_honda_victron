@@ -1,7 +1,26 @@
 menu "Honda-Victron Bridge Configuration"
 
+    choice BRIDGE_NET_TRANSPORT
+        prompt "Network transport to the Victron GX"
+        default BRIDGE_NET_USB_NIC if IDF_TARGET_ESP32S3
+        default BRIDGE_NET_WIFI
+        help
+            How the bridge connects to the Cerbo GX.
+            ESP32-S3: defaults to USB NIC (CDC-ECM USB Ethernet, plugged into a
+            Cerbo USB port); WiFi can be selected instead.
+            ESP32-C6: WiFi only (the C6 has no USB OTG peripheral).
+
+        config BRIDGE_NET_WIFI
+            bool "WiFi (station, joins the GX/Cerbo network)"
+
+        config BRIDGE_NET_USB_NIC
+            bool "USB NIC (CDC-ECM USB Ethernet to the Cerbo)"
+            depends on IDF_TARGET_ESP32S3
+    endchoice
+
     choice BRIDGE_BOARD_TYPE
-        prompt "Target ESP32-C6 Board"
+        prompt "Target Board"
+        default BRIDGE_BOARD_SUPERMINI_S3 if IDF_TARGET_ESP32S3
         default BRIDGE_BOARD_SUPERMINI_C6
         help
             Select the ESP32-C6 board hardware. On Seeed XIAO ESP32-C6,
@@ -10,9 +29,15 @@ menu "Honda-Victron Bridge Configuration"
 
         config BRIDGE_BOARD_XIAO_C6
             bool "Seeed Studio XIAO ESP32-C6"
+            depends on IDF_TARGET_ESP32C6
 
         config BRIDGE_BOARD_SUPERMINI_C6
             bool "ESP32-C6 SuperMini"
+            depends on IDF_TARGET_ESP32C6
+
+        config BRIDGE_BOARD_SUPERMINI_S3
+            bool "ESP32-S3 SuperMini"
+            depends on IDF_TARGET_ESP32S3
     endchoice
 
     config BRIDGE_XIAO_EXTERNAL_ANTENNA
@@ -21,7 +46,7 @@ menu "Honda-Victron Bridge Configuration"
         default n
 
     config BRIDGE_MODBUS_TCP_ENABLE
-        bool "Enable Modbus TCP server (WiFi, port 502)"
+        bool "Enable Modbus TCP server (port 502)"
         default y
 
     config BRIDGE_MODBUS_PORT

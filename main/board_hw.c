@@ -13,6 +13,10 @@ static const char *TAG = "board_hw";
 #elif CONFIG_BRIDGE_BOARD_SUPERMINI_C6
 #define BOARD_LED_GPIO       GPIO_NUM_8
 #define BOARD_LED_ACTIVE_LOW 0
+#elif CONFIG_BRIDGE_BOARD_SUPERMINI_S3
+/* ESP32-S3 SuperMini: plain GPIO LED on GPIO48 (active high). */
+#define BOARD_LED_GPIO       GPIO_NUM_48
+#define BOARD_LED_ACTIVE_LOW 0
 #else
 #define BOARD_LED_GPIO       GPIO_NUM_15
 #define BOARD_LED_ACTIVE_LOW 1
@@ -42,7 +46,11 @@ void board_hw_init(void)
     ESP_LOGI(TAG, "XIAO ESP32-C6 RF switch enabled: onboard ceramic antenna");
 #endif
 #else
+    #if CONFIG_BRIDGE_BOARD_SUPERMINI_S3
+    ESP_LOGI(TAG, "Board: ESP32-S3 SuperMini");
+#else
     ESP_LOGI(TAG, "Board: ESP32-C6 SuperMini (no external RF switch)");
+#endif
 #endif
 
     gpio_config_t led_cfg = {
@@ -75,6 +83,8 @@ const char *board_hw_name(void)
 #endif
 #elif CONFIG_BRIDGE_BOARD_SUPERMINI_C6
     return "ESP32-C6 SuperMini";
+#elif CONFIG_BRIDGE_BOARD_SUPERMINI_S3
+    return "ESP32-S3 SuperMini";
 #else
     return "ESP32-C6";
 #endif

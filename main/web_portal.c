@@ -19,6 +19,9 @@
 #include "esp_log.h"
 #include "mbedtls/base64.h"
 #include "cJSON.h"
+#include "esp_app_desc.h"
+#include "esp_chip_info.h"
+#include "sdkconfig.h"
 
 static const char *TAG = "web_portal";
 
@@ -312,6 +315,29 @@ static esp_err_t handle_status(httpd_req_t *req)
     cJSON_AddStringToObject(root, "wifi_ssid", bs.wifi_ssid);
     cJSON_AddStringToObject(root, "wifi_ip", bs.ip_str);
     cJSON_AddNumberToObject(root, "wifi_rssi", bs.wifi_rssi);
+    cJSON *fw = cJSON_AddObjectToObject(root, "firmware");
+    const esp_app_desc_t *ad = esp_app_get_description();
+    cJSON_AddStringToObject(fw, "version", ad ? ad->version : "");
+    cJSON_AddStringToObject(fw, "project", ad ? ad->project_name : "");
+    char built[40] = "";
+    if (ad) snprintf(built, sizeof(built), "%s %s", ad->date, ad->time);
+    cJSON_AddStringToObject(fw, "built", built);
+    cJSON_AddStringToObject(fw, "idf", ad ? ad->idf_ver : "");
+    const esp_partition_t *run = esp_ota_get_running_partition();
+    cJSON_AddStringToObject(fw, "partition", run ? run->label : "");
+#if CONFIG_IDF_TARGET_ESP32S3
+    cJSON_AddStringToObject(fw, "chip", "ESP32-S3");
+#elif CONFIG_IDF_TARGET_ESP32C6
+    cJSON_AddStringToObject(fw, "chip", "ESP32-C6");
+#else
+    cJSON_AddStringToObject(fw, "chip", CONFIG_IDF_TARGET);
+#endif
+#if CONFIG_BRIDGE_NET_USB_NIC
+    cJSON_AddStringToObject(fw, "transport", "USB NIC");
+#else
+    cJSON_AddStringToObject(fw, "transport", "WiFi");
+#endif
+
     cJSON_AddNumberToObject(root, "modbus_clients", bs.modbus_clients);
     cJSON_AddNumberToObject(root, "modbus_requests", (double)bs.modbus_requests);
     cJSON_AddStringToObject(root, "last_gx_cmd", bs.last_gx_cmd);
@@ -657,7 +683,10 @@ static esp_err_t handle_storage_cfg(httpd_req_t *req)
     app_config_get(&cfg);
     event_log_add("CFG", "Storage mode: %s, idle=%um, wake=%um",
                   cfg.storage.enabled ? "ON" : "OFF", cfg.storage.idle_min, cfg.storage.wake_min);
-    httpd_resp_sendstr(req, "{\"ok\":true}");
+    char resp[96];
+    snprintf(resp, sizeof(resp), "{\"ok\":true,\"enabled\":%s,\"idle_min\":%u,\"wake_min\":%u}",
+             cfg.storage.enabled ? "true" : "false", cfg.storage.idle_min, cfg.storage.wake_min);
+    httpd_resp_sendstr(req, resp);
     return ESP_OK;
 }
 
@@ -755,7 +784,8 @@ static const char INDEX_HTML[] =
 ".badge{display:inline-block;min-width:16px;padding:0 5px;margin-left:4px;border-radius:9px;background:#b83232;color:#fff;font-size:11px;line-height:17px}"
 ".tab{display:none}.tab.on{display:block}"
 "@media(max-width:420px){.tabs button{font-size:13px}input{max-width:100%;box-sizing:border-box}}"
-"</style></head><body><h1>Honda EU3200i &rarr; Victron GX</h1>"
+".ok{color:#7d7}"
+"</style></head><body><h1>Honda EU3200i &rarr; Victron GX</h1><div class=k id=fw_hdr></div>"
 "<nav class=tabs>"
 "<button id=tb_status class=on onclick=\"showTab('status')\">Status<span class=badge id=bd_alerts style=display:none></span></button>"
 "<button id=tb_maint onclick=\"showTab('maint')\">Maintenance<span class=badge id=bd_maint style='display:none;background:#b06a00'></span></button>"
@@ -788,11 +818,12 @@ static const char INDEX_HTML[] =
 "<button class=sec onclick='wifiReconnect()'>Reconnect WiFi</button>"
 "<div class=k>Top = highest priority. Use the arrows to reorder.</div></div>"
 "<div class=card><h2>Storage Mode (Deep Sleep)</h2>"
+"<div>Storage mode: <b id=st_state>...</b></div>"
 "<label><input type=checkbox id=st_en> Enabled</label> "
 "No-Honda idle (min): <input id=st_idle type=number min=5 max=1440 style='width:70px'> "
 "Wake BLE scan (min): <input id=st_wake type=number min=1 max=60 style='width:60px'> "
-"<button onclick='saveStorage()'>Save</button><div class=k id=st_info></div></div>"
-"<div class=card><h2>Firmware OTA Update</h2>"
+"<button onclick='saveStorage()'>Save</button> <span id=st_save class=k></span><div class=k id=st_info></div></div>"
+"<div class=card><h2>Firmware OTA Update</h2><div class=k id=fw_info></div>"
 "<input id=ota_file type=file accept='.bin'><button onclick='doOta()'>Upload &amp; Flash</button>"
 "<div class=k id=ota_st></div></div>"
 "<div class=card><h2>Admin Password</h2><input id=a_pass type=password placeholder='New admin pass'>"
@@ -809,7 +840,9 @@ static const char INDEX_HTML[] =
 "async function api(p,b){var o=b?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)}:{};"
 "var r=await fetch(p,o);if(!r.ok)alert(await r.text());return r.ok?r.json():null;}"
 "var storageLoaded=false;var wifiNames=[];"
+"function fwText(d){var f=d.firmware||{};return 'Firmware '+(f.version||'?')+' | built '+(f.built||'?')+' | '+(f.partition||'?')+' | '+(f.chip||'?')+' | '+(f.transport||'?');}"
 "async function refresh(){var d=await api('/api/status');if(!d)return;"
+"var fwt=fwText(d);document.getElementById('fw_hdr').textContent=fwt;document.getElementById('fw_info').textContent='Running: '+fwt;"
 "document.getElementById('st').innerHTML="
 "'<div><div class=k>Engine</div><div class=v>'+(d.engine_running?'RUNNING':'STOPPED')+'</div></div>'"
 "+'<div><div class=k>Power</div><div class=v>'+d.power_w+' W ('+d.voltage_v+'V / '+d.current_a.toFixed(1)+'A)</div></div>'"
@@ -824,6 +857,7 @@ static const char INDEX_HTML[] =
 "document.getElementById('oil').innerHTML='Since last change: <b>'+d.oil_since_h+' h</b> | Remaining: <b>'+d.oil_rem_h+' h</b> (interval '+d.oil_interval_h+' h)';"
 "if(!storageLoaded){document.getElementById('st_en').checked=d.storage.enabled;document.getElementById('st_idle').value=d.storage.idle_min;document.getElementById('st_wake').value=d.storage.wake_min;storageLoaded=true;}"
 "document.getElementById('st_info').textContent='No Honda seen for '+Math.floor(d.storage.no_honda_s/60)+' min (threshold '+d.storage.idle_min+' min)';"
+"var ss=document.getElementById('st_state');ss.textContent=d.storage.enabled?'ON':'OFF';ss.style.color=d.storage.enabled?'#7d7':'#f99';"
 "document.getElementById('gen_info').innerHTML='Paired: <b>'+(d.paired_name||'None')+'</b> ('+(d.paired_mac||'-')+') '+(d.auth_locked?'<b style=color:#f66>AUTH LOCKED</b>':'');"
 "document.getElementById('scan_list').innerHTML=(d.scan_items||[]).map(function(x){return '<div>'+(x.name||'(no name)')+' '+x.mac+' ('+x.rssi+'dBm) <button class=sec onclick=\"pick(\\''+x.mac+'\\',\\''+x.name+'\\',\\''+x.addr_type+'\\')\">Use</button></div>';}).join('');"
 "function eh(s){return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/\"/g,'&quot;');}"
@@ -857,11 +891,16 @@ static const char INDEX_HTML[] =
 "async function setEco(on){if(confirm(on?'Turn Eco ON?':'Switch to Regular (Eco OFF)?')){await api('/api/eco',{eco:on});refresh();}}"
 "async function stopGen(){if(confirm('Send BLE stop to Honda generator?'))await api('/api/gen/stop',{});}"
 "async function oilReset(){await api('/api/oil/reset',{interval_h:parseInt(oil_iv.value)||100});refresh();}"
-"async function saveStorage(){await api('/api/storage',{enabled:st_en.checked,idle_min:parseInt(st_idle.value)||120,wake_min:parseInt(st_wake.value)||5});refresh();}"
+"async function saveStorage(){var m=document.getElementById('st_save');m.textContent='Saving...';m.style.color='';"
+"var r=await api('/api/storage',{enabled:st_en.checked,idle_min:parseInt(st_idle.value)||120,wake_min:parseInt(st_wake.value)||5});"
+"if(r&&r.ok){m.style.color='#7d7';m.textContent='Saved: storage mode '+(r.enabled?'ON':'OFF')+' (idle '+r.idle_min+' min, wake '+r.wake_min+' min)';storageLoaded=false;}"
+"else{m.style.color='#f99';m.textContent='Save failed';}refresh();}"
 "async function setPass(){await api('/api/admin/pass',{password:a_pass.value});a_pass.value='';}"
 "async function doOta(){var f=ota_file.files[0];if(!f){alert('Choose .bin');return;}"
-"ota_st.textContent='Uploading...';var r=await fetch('/api/ota',{method:'POST',body:f});"
-"ota_st.textContent=r.ok?'Flashed! Rebooting...':'Failed: '+await r.text();}"
+"ota_st.textContent='Uploading...';"
+"try{var r=await fetch('/api/ota',{method:'POST',body:f});"
+"ota_st.textContent=r.ok?'Flashed! Rebooting... Check the firmware version in the header after it comes back.':'Failed: '+await r.text();}"
+"catch(e){ota_st.textContent='Failed: connection lost during upload ('+(e&&e.message?e.message:'network error')+'). The firmware was not confirmed; check the event log and firmware version after reconnecting.';}}"
 "var t0='status';try{t0=(location.hash||'').slice(1)||localStorage.getItem('bridgeTab')||'status';}catch(e){}showTab(t0);refresh();setInterval(refresh,3000);</script></body></html>";
 
 static esp_err_t handle_index(httpd_req_t *req)
