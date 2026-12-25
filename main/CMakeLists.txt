@@ -28,6 +28,7 @@ set(bridge_reqs
         json
         mdns
         esp_coex
+        esp_driver_rmt
 )
 
 if(CONFIG_BRIDGE_NET_USB_NIC)

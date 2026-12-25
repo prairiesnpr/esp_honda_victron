@@ -63,6 +63,17 @@ idf.py -p <port> flash
 
 When switching targets, run `idf.py fullclean` first (or delete `sdkconfig`) so the target-specific defaults apply.
 
+Status LED (compile-time, `idf.py menuconfig` -> Honda-Victron Bridge Configuration):
+
+| Target / board | LED type | GPIO | Notes |
+| --- | --- | --- | --- |
+| ESP32-C6 SuperMini | Plain GPIO, active high | 8 | unchanged |
+| Seeed XIAO ESP32-C6 | Plain GPIO, active low | 15 | unchanged |
+| Waveshare ESP32-S3 Mini | WS2812 RGB, RGB order | 21 | default on S3 |
+| Generic ESP32-S3 SuperMini | WS2812 (often GRB) | 48 | set `CONFIG_BRIDGE_LED_GPIO=48` and GRB order |
+
+Symbols: `BRIDGE_LED_TYPE` (plain GPIO or WS2812), `BRIDGE_LED_GPIO`, `BRIDGE_LED_ACTIVE_LOW` (plain GPIO only), `BRIDGE_LED_WS2812_ORDER` (RGB or GRB). The LED lights (dim green on WS2812) while the bridge is connected to the Honda. If red and green look swapped on a WS2812, flip the color order.
+
 The web UI header shows the running firmware: git commit, build date/time, OTA partition, chip and transport.
 
 ## Setup and usage

@@ -36,8 +36,60 @@ menu "Honda-Victron Bridge Configuration"
             depends on IDF_TARGET_ESP32C6
 
         config BRIDGE_BOARD_SUPERMINI_S3
-            bool "ESP32-S3 SuperMini"
+            bool "Waveshare ESP32-S3 Mini (ESP32-S3-Zero)"
             depends on IDF_TARGET_ESP32S3
+    endchoice
+
+    choice BRIDGE_LED_TYPE
+        prompt "Status LED type"
+        default BRIDGE_LED_WS2812 if IDF_TARGET_ESP32S3
+        default BRIDGE_LED_PLAIN
+        help
+            The status LED lights while the bridge is connected to the Honda.
+            ESP32-S3: WS2812 RGB LED (Waveshare ESP32-S3 Mini: GPIO21).
+            ESP32-C6 boards: plain GPIO LED.
+
+        config BRIDGE_LED_PLAIN
+            bool "Plain GPIO LED (on/off level)"
+
+        config BRIDGE_LED_WS2812
+            bool "WS2812 addressable RGB LED (RMT)"
+    endchoice
+
+    config BRIDGE_LED_GPIO
+        int "Status LED GPIO"
+        default 21 if IDF_TARGET_ESP32S3
+        default 15 if BRIDGE_BOARD_XIAO_C6
+        default 8 if BRIDGE_BOARD_SUPERMINI_C6
+        default 15
+        range 0 48
+        help
+            GPIO driving the status LED.
+            Waveshare ESP32-S3 Mini (ESP32-S3-Zero): WS2812 on GPIO21 (default).
+            Generic ESP32-S3 SuperMini: often a WS2812 or LED on GPIO48.
+            ESP32-C6 SuperMini: GPIO8. Seeed XIAO ESP32-C6: GPIO15 (active low).
+
+    config BRIDGE_LED_ACTIVE_LOW
+        bool "Plain GPIO LED is active low"
+        depends on BRIDGE_LED_PLAIN
+        default y if BRIDGE_BOARD_XIAO_C6
+        default n
+
+    choice BRIDGE_LED_WS2812_ORDER
+        prompt "WS2812 color byte order"
+        depends on BRIDGE_LED_WS2812
+        default BRIDGE_LED_WS2812_ORDER_RGB if IDF_TARGET_ESP32S3
+        default BRIDGE_LED_WS2812_ORDER_GRB
+        help
+            Waveshare's ESP-IDF tutorial for the ESP32-S3-Zero Mini sets the
+            LED to RGB order (LED_STRIP_COLOR_COMPONENT_FMT_RGB); most WS2812
+            LEDs use GRB. Only affects which color is shown.
+
+        config BRIDGE_LED_WS2812_ORDER_RGB
+            bool "RGB (Waveshare ESP32-S3 Mini)"
+
+        config BRIDGE_LED_WS2812_ORDER_GRB
+            bool "GRB (standard WS2812)"
     endchoice
 
     config BRIDGE_XIAO_EXTERNAL_ANTENNA

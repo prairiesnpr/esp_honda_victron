@@ -2,9 +2,15 @@
 # The USB OTG peripheral (GPIO19/20) is used by the USB NIC, so the console goes to UART0.
 CONFIG_ESP_CONSOLE_UART_DEFAULT=y
 
-# Board: ESP32-S3 SuperMini
+# Board: Waveshare ESP32-S3 Mini (ESP32-S3-Zero)
 CONFIG_BRIDGE_BOARD_SUPERMINI_S3=y
 CONFIG_BRIDGE_NET_USB_NIC=y
+
+# Status LED: WS2812 RGB on GPIO21 (Waveshare ESP32-S3 Mini), RGB byte order.
+# Generic ESP32-S3 SuperMini: set CONFIG_BRIDGE_LED_GPIO=48 (and usually GRB order) in menuconfig.
+CONFIG_BRIDGE_LED_WS2812=y
+CONFIG_BRIDGE_LED_GPIO=21
+CONFIG_BRIDGE_LED_WS2812_ORDER_RGB=y
 
 # TinyUSB CDC-ECM (Venus OS on the Cerbo GX G2 has cdc_ether, not cdc_ncm)
 CONFIG_TINYUSB_NET_MODE_ECM_RNDIS=y
