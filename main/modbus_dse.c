@@ -160,6 +160,63 @@ static uint16_t read_dse_reg(uint16_t addr, const bridge_state_t *st)
     }
 }
 
+/* GX STOP debounce.
+ * Victron dbus_generator enable() (run whenever dbus-modbus-client re-adds
+ * genset/41 after a Modbus/WiFi drop) initializes the genset state to STOPPED
+ * and writes SCF_TELEMETRY_STOP before its first tick() evaluates SOC and
+ * writes SCF_TELEMETRY_START 1-4 s later. On a pull-start Honda that STOP
+ * kills a running generator. So a GX STOP is held for 10 s; a GX START within
+ * that window cancels it. A real stop (e.g. SOC stop point) just happens 10 s
+ * later. Web UI and Shelly stops call honda_ble_request_stop() directly and
+ * stay instant.
+ *
+ * Threading: the pending flag/deadline are guarded by bridge_state_lock(),
+ * which is a FreeRTOS mutex, so esp_timer_* calls under it are fine. The
+ * esp_timer callback runs in the esp_timer task; it only snapshots state,
+ * logs, and calls honda_ble_request_stop(), which just sets a flag and
+ * notifies the BLE worker task (non-blocking, tiny stack use).
+ */
+#define GX_STOP_DEBOUNCE_US   (10ULL * 1000000ULL)
+#define GX_STOP_EARLY_SLACK_US 100000LL
+
+static esp_timer_handle_t s_gx_stop_timer;
+static bool s_gx_stop_pending;
+static int64_t s_gx_stop_deadline_us;
+
+static void gx_stop_debounce_cb(void *arg)
+{
+    (void)arg;
+    bridge_state_t snap;
+    bridge_state_snapshot(&snap);
+
+    bridge_state_lock();
+    if (!s_gx_stop_pending) {
+        /* Canceled by a GX START (or already handled). */
+        bridge_state_unlock();
+        return;
+    }
+    if (esp_timer_get_time() + GX_STOP_EARLY_SLACK_US < s_gx_stop_deadline_us) {
+        /* Stale callback from an earlier, canceled debounce. */
+        bridge_state_unlock();
+        return;
+    }
+    s_gx_stop_pending = false;
+    bridge_state_t *st = bridge_state_ptr();
+    bool send = snap.honda_connected && snap.engine_running;
+    strlcpy(st->last_gx_cmd,
+            send ? "STOP from GX -> sent after 10s debounce"
+                 : "STOP from GX skipped (already stopped/offline)",
+            sizeof(st->last_gx_cmd));
+    bridge_state_unlock();
+
+    if (send) {
+        event_log_add("GX", "Pending GX STOP elapsed -> sending Honda BLE stop");
+        honda_ble_request_stop("Modbus-GX");
+    } else {
+        event_log_add("GX", "Pending GX STOP elapsed -> skipped (already stopped/offline)");
+    }
+}
+
 /* Stop safety: ONLY send Honda BLE stop on an explicit validated GX write of
  * SCF_TELEMETRY_STOP (35733 + ones'-complement 29802) while the Honda is
  * connected and running. Never on boot, reconnect, timeout, or stale value.
@@ -180,19 +237,53 @@ static void handle_scf_command(uint16_t key, uint16_t comp)
 
     if (key == SCF_TELEMETRY_STOP) {
         if (snap.honda_connected && snap.engine_running) {
-            strlcpy(st->last_gx_cmd, "STOP from GX -> sending BLE stop", sizeof(st->last_gx_cmd));
-            bridge_state_unlock();
-            event_log_add("GX", "Explicit GX STOP (35733) -> sending Honda BLE stop");
-            honda_ble_request_stop("Modbus-GX");
+            if (s_gx_stop_pending) {
+                /* Leave the running debounce alone so repeated STOP writes
+                 * don't push a real stop further out. */
+                strlcpy(st->last_gx_cmd, "STOP from GX (debounce already pending)", sizeof(st->last_gx_cmd));
+                bridge_state_unlock();
+                event_log_add("GX", "Explicit GX STOP (35733) ignored: 10s debounce already pending");
+            } else if (s_gx_stop_timer == NULL) {
+                /* Debounce timer unavailable: keep the old immediate behavior. */
+                strlcpy(st->last_gx_cmd, "STOP from GX -> sending BLE stop", sizeof(st->last_gx_cmd));
+                bridge_state_unlock();
+                event_log_add("GX", "Explicit GX STOP (35733) -> sending Honda BLE stop (no debounce timer)");
+                honda_ble_request_stop("Modbus-GX");
+            } else {
+                s_gx_stop_pending = true;
+                s_gx_stop_deadline_us = esp_timer_get_time() + (int64_t)GX_STOP_DEBOUNCE_US;
+                esp_timer_stop(s_gx_stop_timer); /* ignore: not running */
+                esp_err_t terr = esp_timer_start_once(s_gx_stop_timer, GX_STOP_DEBOUNCE_US);
+                if (terr != ESP_OK) {
+                    s_gx_stop_pending = false;
+                    strlcpy(st->last_gx_cmd, "STOP from GX -> sending BLE stop", sizeof(st->last_gx_cmd));
+                    bridge_state_unlock();
+                    event_log_add("GX", "Explicit GX STOP (35733) -> debounce start failed (%s), sending Honda BLE stop",
+                                  esp_err_to_name(terr));
+                    honda_ble_request_stop("Modbus-GX");
+                } else {
+                    strlcpy(st->last_gx_cmd, "STOP from GX -> 10s debounce pending", sizeof(st->last_gx_cmd));
+                    bridge_state_unlock();
+                    event_log_add("GX", "Explicit GX STOP (35733) -> 10s debounce started (canceled if GX START follows)");
+                }
+            }
         } else {
             strlcpy(st->last_gx_cmd, "STOP from GX (already stopped/offline)", sizeof(st->last_gx_cmd));
             bridge_state_unlock();
             event_log_add("GX", "GX STOP (35733) ignored: generator already stopped/offline");
         }
     } else if (key == SCF_TELEMETRY_START) {
-        strlcpy(st->last_gx_cmd, "START from GX (ignored: pull-start)", sizeof(st->last_gx_cmd));
-        bridge_state_unlock();
-        event_log_add("GX", "GX START (35732) ignored (pull-start generator)");
+        if (s_gx_stop_pending) {
+            s_gx_stop_pending = false;
+            if (s_gx_stop_timer) esp_timer_stop(s_gx_stop_timer);
+            strlcpy(st->last_gx_cmd, "START from GX -> canceled pending STOP", sizeof(st->last_gx_cmd));
+            bridge_state_unlock();
+            event_log_add("GX", "GX START (35732) -> canceled pending GX STOP");
+        } else {
+            strlcpy(st->last_gx_cmd, "START from GX (ignored: pull-start)", sizeof(st->last_gx_cmd));
+            bridge_state_unlock();
+            event_log_add("GX", "GX START (35732) ignored (pull-start generator)");
+        }
     } else if (key == SCF_SELECT_AUTO_MODE) {
         st->auto_mode_enabled = true;
         strlcpy(st->last_gx_cmd, "SELECT_AUTO_MODE (35701)", sizeof(st->last_gx_cmd));
@@ -483,6 +574,14 @@ static void modbus_rtu_task(void *arg)
 esp_err_t modbus_dse_start(void)
 {
     uint8_t mac[6];
+    const esp_timer_create_args_t gx_stop_args = {
+        .callback = gx_stop_debounce_cb,
+        .name = "gx_stop_dbnc",
+    };
+    if (esp_timer_create(&gx_stop_args, &s_gx_stop_timer) != ESP_OK) {
+        s_gx_stop_timer = NULL;
+        ESP_LOGW(TAG, "GX STOP debounce timer create failed; GX STOP will act immediately");
+    }
     if (esp_read_mac(mac, ESP_MAC_WIFI_STA) == ESP_OK) {
         s_fallback_serial = ((uint32_t)mac[2] << 24) | ((uint32_t)mac[3] << 16) |
                             ((uint32_t)mac[4] << 8) | mac[5];
