@@ -303,6 +303,8 @@ static esp_err_t handle_status(httpd_req_t *req)
     cJSON_AddBoolToObject(root, "fuel_valid", bs.fuel_valid && bs.fuel_pct <= 100);
     cJSON_AddNumberToObject(root, "fuel_rem_min", bs.fuel_remaining_min);
     cJSON_AddStringToObject(root, "serial", bs.serial);
+    cJSON_AddStringToObject(root, "model", bs.model);
+    cJSON_AddStringToObject(root, "protocol", bs.is_poll_protocol ? "poll" : "push");
     cJSON_AddBoolToObject(root, "low_fuel_warn", bs.low_fuel_warn);
     cJSON_AddBoolToObject(root, "oil_due", bs.oil_due);
     cJSON_AddBoolToObject(root, "overload_warn", bs.overload_warn);

@@ -40,8 +40,11 @@ void bridge_state_recompute_warnings(void)
     s_state.oil_due = (cfg.oil.interval_hours > 0) &&
                       (s_state.runtime_hours >= cfg.oil.last_change_hours + cfg.oil.interval_hours);
     s_state.low_fuel_warn = s_state.fuel_valid && (s_state.fuel_pct <= LOW_FUEL_WARN_PCT);
+    uint16_t ov_thresh = (s_state.max_power_watts > 0)
+                             ? (uint16_t)((s_state.max_power_watts * 7u) / 8u)
+                             : OVERLOAD_WARN_W;
     s_state.overload_warn = s_state.honda_connected && s_state.engine_running &&
-                            (s_state.power_watts >= OVERLOAD_WARN_W);
+                            (s_state.power_watts >= ov_thresh);
     bridge_state_unlock();
 }
 

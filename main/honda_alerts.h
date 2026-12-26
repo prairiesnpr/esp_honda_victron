@@ -10,12 +10,16 @@
  * the upstream honda_generator _parse_error_bytes). Each frame is checked on
  * its own so inverter warnings are not lost (upstream PushAPI.get_warning_bit
  * only looks at the ECU frame). */
-#define HONDA_ALERT_MAX 36
+#define HONDA_ALERT_MAX 96
 
 typedef enum {
     ALERT_SRC_ECU = 0,
     ALERT_SRC_INV = 1,
     ALERT_SRC_BT  = 2,
+    ALERT_SRC_POLL_Z44A_WARN  = 3,
+    ALERT_SRC_POLL_Z44A_FAULT = 4,
+    ALERT_SRC_POLL_Z37A_WARN  = 5,
+    ALERT_SRC_POLL_Z37A_FAULT = 6,
 } alert_src_t;
 
 typedef enum {

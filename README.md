@@ -41,6 +41,16 @@ Thanks to https://github.com/ksanislo/honda_generator for documenting the Honda 
 
 Powered over USB. Tested with a Honda EU3200i (`EBKJ`).
 
+### Experimental: Honda BLE Poll-protocol models (untested on hardware)
+
+This branch adds experimental support for Honda's older Bluetooth LE Polling protocol alongside the EU3200i Push protocol, auto-detected from the generator's serial prefix and GATT services:
+
+- **EU2200i** (`EAMT`, Z44A): runtime hours, current, power, Eco status, warnings/faults, remote stop (no PIN required; defaults to `00000000`).
+- **EU7000is** (`EEJD`, Z37A): runtime hours, current, power, Eco status, fuel level and remaining time, warnings/faults, remote stop (4-digit PIN).
+- **EM5000SX** (`EBMC`, Z23W) & **EM6500SX** (`EBJC`, Z23W): runtime hours, current, power, Eco status and BLE Eco control, remote stop (4-digit PIN).
+
+Remote engine start (electric-start Poll models only) is **disabled by default** behind Kconfig `BRIDGE_ALLOW_REMOTE_START` (`default n`) until verified on real hardware.
+
 ## Build and flash
 
 Built with ESP-IDF v5.4.

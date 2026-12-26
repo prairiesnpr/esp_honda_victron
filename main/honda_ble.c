@@ -10,6 +10,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/semphr.h"
+#include "freertos/queue.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "sdkconfig.h"
@@ -50,6 +51,46 @@ static const ble_uuid128_t UUID_BT_SERIAL_CHR =
     BLE_UUID128_INIT(0xde, 0xaa, 0xc7, 0x4a, 0x2c, 0xc9, 0x3c, 0xa7,
                      0x99, 0x45, 0x59, 0x4f, 0x07, 0x00, 0xcd, 0x92);
 
+/* Poll architecture: Remote Control Service (066B0001-5D90-4939-A7BA-7B9222F53E81) */
+static const ble_uuid128_t UUID_REMOTE_CTRL_SVC =
+    BLE_UUID128_INIT(0x81, 0x3e, 0xf5, 0x22, 0x92, 0x7b, 0xba, 0xa7,
+                     0x39, 0x49, 0x90, 0x5d, 0x01, 0x00, 0x6b, 0x06);
+static const ble_uuid128_t UUID_RC_ENG_CTRL =
+    BLE_UUID128_INIT(0x81, 0x3e, 0xf5, 0x22, 0x92, 0x7b, 0xba, 0xa7,
+                     0x39, 0x49, 0x90, 0x5d, 0x02, 0x00, 0x6b, 0x06);
+static const ble_uuid128_t UUID_RC_ENG_STATUS =
+    BLE_UUID128_INIT(0x81, 0x3e, 0xf5, 0x22, 0x92, 0x7b, 0xba, 0xa7,
+                     0x39, 0x49, 0x90, 0x5d, 0x03, 0x00, 0x6b, 0x06);
+static const ble_uuid128_t UUID_RC_CTRL_SEQ =
+    BLE_UUID128_INIT(0x81, 0x3e, 0xf5, 0x22, 0x92, 0x7b, 0xba, 0xa7,
+                     0x39, 0x49, 0x90, 0x5d, 0x04, 0x00, 0x6b, 0x06);
+static const ble_uuid128_t UUID_RC_SERIAL =
+    BLE_UUID128_INIT(0x81, 0x3e, 0xf5, 0x22, 0x92, 0x7b, 0xba, 0xa7,
+                     0x39, 0x49, 0x90, 0x5d, 0x05, 0x00, 0x6b, 0x06);
+static const ble_uuid128_t UUID_RC_AUTH =
+    BLE_UUID128_INIT(0x81, 0x3e, 0xf5, 0x22, 0x92, 0x7b, 0xba, 0xa7,
+                     0x39, 0x49, 0x90, 0x5d, 0x06, 0x00, 0x6b, 0x06);
+static const ble_uuid128_t UUID_RC_CHG_PASS =
+    BLE_UUID128_INIT(0x81, 0x3e, 0xf5, 0x22, 0x92, 0x7b, 0xba, 0xa7,
+                     0x39, 0x49, 0x90, 0x5d, 0x07, 0x00, 0x6b, 0x06);
+
+/* Poll architecture: Diagnostic Control Service (B4EF0001-62D2-483C-8293-119E2A99A82B) */
+static const ble_uuid128_t UUID_DIAG_CTRL_SVC =
+    BLE_UUID128_INIT(0x2b, 0xa8, 0x99, 0x2a, 0x9e, 0x11, 0x93, 0x82,
+                     0x3c, 0x48, 0xd2, 0x62, 0x01, 0x00, 0xef, 0xb4);
+static const ble_uuid128_t UUID_DIAG_CMD =
+    BLE_UUID128_INIT(0x2b, 0xa8, 0x99, 0x2a, 0x9e, 0x11, 0x93, 0x82,
+                     0x3c, 0x48, 0xd2, 0x62, 0x02, 0x00, 0xef, 0xb4);
+static const ble_uuid128_t UUID_DIAG_RESP =
+    BLE_UUID128_INIT(0x2b, 0xa8, 0x99, 0x2a, 0x9e, 0x11, 0x93, 0x82,
+                     0x3c, 0x48, 0xd2, 0x62, 0x03, 0x00, 0xef, 0xb4);
+static const ble_uuid128_t UUID_DIAG_FW_VER =
+    BLE_UUID128_INIT(0x2b, 0xa8, 0x99, 0x2a, 0x9e, 0x11, 0x93, 0x82,
+                     0x3c, 0x48, 0xd2, 0x62, 0x04, 0x00, 0xef, 0xb4);
+static const ble_uuid128_t UUID_DIAG_UNIT_OP =
+    BLE_UUID128_INIT(0x2b, 0xa8, 0x99, 0x2a, 0x9e, 0x11, 0x93, 0x82,
+                     0x3c, 0x48, 0xd2, 0x62, 0x05, 0x00, 0xef, 0xb4);
+
 static const ble_uuid16_t UUID_CCCD = BLE_UUID16_INIT(0x2902);
 
 #define CAN_ECU_STATUS     0x312
@@ -76,6 +117,66 @@ static const ble_uuid16_t UUID_CCCD = BLE_UUID16_INIT(0x2902);
 #define CMD_REPLY_WAIT_MS  1500
 #define EU3200I_TANK_ML    4700.0f
 
+/* Poll architecture constants (ksanislo/honda_generator) */
+#define POLL_FUNC_START_ECO    0x1027
+#define POLL_FUNC_STOP_ECO     0x1028
+#define POLL_STOP_ATTEMPTS     3
+#define POLL_INTERVAL_MS       2500
+#define POLL_FAIL_RECONNECT    3
+#define Z37A_FUEL_TANK_LITERS  19.31f
+
+enum {
+    ENG_UNIT_Z45A = 0, /* EU3200i (Push) */
+    ENG_UNIT_Z44A = 1, /* EU2200i (Poll) */
+    ENG_UNIT_Z37A = 2, /* EU7000is (Poll) */
+    ENG_UNIT_Z23W = 3, /* EM5000SX / EM6500SX (Poll) */
+};
+
+typedef struct {
+    const char *prefix;
+    const char *name;
+    uint16_t max_power_watts;
+    bool is_poll;
+    uint8_t engine_unit;
+    bool remote_start;
+    bool fuel_sensor;
+    bool eco_control;
+    bool requires_password;
+    bool has_control_seq;
+    uint8_t control_seq[5];
+} honda_model_spec_t;
+
+/* Matches SERIAL_PREFIX_TO_MODEL + MODEL_SPECS in ksanislo/honda_generator api.py */
+static const honda_model_spec_t s_model_specs[] = {
+    { "EAMT", "EU2200i",  2200, true,  ENG_UNIT_Z44A, false, false, false, false, true,  {0x01, 0x50, 0x3C, 0x00, 0x00} },
+    { "EBKJ", "EU3200i",  3200, false, ENG_UNIT_Z45A, false, true,  false, true,  false, {0} },
+    { "EBMC", "EM5000SX", 5000, true,  ENG_UNIT_Z23W, true,  false, true,  true,  true,  {0x03, 0x3C, 0x28, 0x3C, 0x28} },
+    { "EBJC", "EM6500SX", 6500, true,  ENG_UNIT_Z23W, true,  false, true,  true,  true,  {0x03, 0x3C, 0x28, 0x3C, 0x28} },
+    { "EEJD", "EU7000is", 7000, true,  ENG_UNIT_Z37A, true,  true,  false, true,  true,  {0x02, 0x3C, 0x28, 0x28, 0x3C} },
+};
+
+/* Match GeneratorAPIProtocol.get_model_from_serial(): prefix before '-' or first 4 chars. */
+static const honda_model_spec_t *honda_model_lookup_by_serial(const char *serial)
+{
+    if (!serial || !serial[0]) return NULL;
+    char prefix[8] = {0};
+    const char *dash = strchr(serial, '-');
+    size_t len = dash ? (size_t)(dash - serial) : strlen(serial);
+    if (!dash && len > 4) len = 4;
+    if (len >= sizeof(prefix)) len = sizeof(prefix) - 1;
+    memcpy(prefix, serial, len);
+    prefix[len] = '\0';
+    for (size_t i = 0; i < sizeof(s_model_specs) / sizeof(s_model_specs[0]); i++) {
+        if (strcmp(prefix, s_model_specs[i].prefix) == 0) return &s_model_specs[i];
+    }
+    return NULL;
+}
+
+typedef struct {
+    uint8_t data[24];
+    uint8_t len;
+} poll_diag_pkt_t;
+
 typedef struct {
     uint16_t val_handle;
     uint16_t cccd_handle;
@@ -98,7 +199,19 @@ static struct {
 
     uint16_t gen_svc_start, gen_svc_end;
     uint16_t bt_svc_start, bt_svc_end;
+    uint16_t rc_svc_start, rc_svc_end;
+    uint16_t diag_svc_start, diag_svc_end;
     chr_info_t chr_req, chr_resp, chr_can, chr_err, chr_auth, chr_serial;
+    chr_info_t chr_rc_eng_ctrl, chr_rc_eng_status, chr_rc_ctrl_seq;
+    chr_info_t chr_rc_serial, chr_rc_auth, chr_rc_chg_pass;
+    chr_info_t chr_diag_cmd, chr_diag_resp, chr_diag_fw_ver, chr_diag_unit_op;
+
+    bool is_poll_session;
+    bool poll_shutting_down;
+    const honda_model_spec_t *active_model;
+    bool start_requested;
+    char start_source[24];
+    QueueHandle_t diag_q;
 
     SemaphoreHandle_t op_sem;
     int op_status;
@@ -375,6 +488,12 @@ static int on_disc_svc(uint16_t ch, const struct ble_gatt_error *err, const stru
         } else if (ble_uuid_cmp(&svc->uuid.u, &UUID_BT_UNIT_SVC.u) == 0) {
             s_ble.bt_svc_start = svc->start_handle;
             s_ble.bt_svc_end = svc->end_handle;
+        } else if (ble_uuid_cmp(&svc->uuid.u, &UUID_REMOTE_CTRL_SVC.u) == 0) {
+            s_ble.rc_svc_start = svc->start_handle;
+            s_ble.rc_svc_end = svc->end_handle;
+        } else if (ble_uuid_cmp(&svc->uuid.u, &UUID_DIAG_CTRL_SVC.u) == 0) {
+            s_ble.diag_svc_start = svc->start_handle;
+            s_ble.diag_svc_end = svc->end_handle;
         }
     } else if (err->status == BLE_HS_EDONE || err->status != 0) {
         s_ble.op_status = (err->status == BLE_HS_EDONE) ? 0 : err->status;
@@ -394,6 +513,16 @@ static int on_disc_chr(uint16_t ch, const struct ble_gatt_error *err, const stru
         else if (ble_uuid_cmp(&chr->uuid.u, &UUID_GEN_ERR_WARN.u) == 0) dst = &s_ble.chr_err;
         else if (ble_uuid_cmp(&chr->uuid.u, &UUID_BT_AUTH_CHR.u) == 0) dst = &s_ble.chr_auth;
         else if (ble_uuid_cmp(&chr->uuid.u, &UUID_BT_SERIAL_CHR.u) == 0) dst = &s_ble.chr_serial;
+        else if (ble_uuid_cmp(&chr->uuid.u, &UUID_RC_ENG_CTRL.u) == 0) dst = &s_ble.chr_rc_eng_ctrl;
+        else if (ble_uuid_cmp(&chr->uuid.u, &UUID_RC_ENG_STATUS.u) == 0) dst = &s_ble.chr_rc_eng_status;
+        else if (ble_uuid_cmp(&chr->uuid.u, &UUID_RC_CTRL_SEQ.u) == 0) dst = &s_ble.chr_rc_ctrl_seq;
+        else if (ble_uuid_cmp(&chr->uuid.u, &UUID_RC_SERIAL.u) == 0) dst = &s_ble.chr_rc_serial;
+        else if (ble_uuid_cmp(&chr->uuid.u, &UUID_RC_AUTH.u) == 0) dst = &s_ble.chr_rc_auth;
+        else if (ble_uuid_cmp(&chr->uuid.u, &UUID_RC_CHG_PASS.u) == 0) dst = &s_ble.chr_rc_chg_pass;
+        else if (ble_uuid_cmp(&chr->uuid.u, &UUID_DIAG_CMD.u) == 0) dst = &s_ble.chr_diag_cmd;
+        else if (ble_uuid_cmp(&chr->uuid.u, &UUID_DIAG_RESP.u) == 0) dst = &s_ble.chr_diag_resp;
+        else if (ble_uuid_cmp(&chr->uuid.u, &UUID_DIAG_FW_VER.u) == 0) dst = &s_ble.chr_diag_fw_ver;
+        else if (ble_uuid_cmp(&chr->uuid.u, &UUID_DIAG_UNIT_OP.u) == 0) dst = &s_ble.chr_diag_unit_op;
         if (dst) { dst->val_handle = chr->val_handle; dst->properties = chr->properties; }
     } else if (err->status == BLE_HS_EDONE || err->status != 0) {
         s_ble.op_status = (err->status == BLE_HS_EDONE) ? 0 : err->status;
@@ -428,12 +557,33 @@ static int wait_op(uint32_t timeout_ms)
     return s_ble.op_status;
 }
 
-static int gatt_write_sync(uint16_t handle, const uint8_t *buf, uint16_t len)
+static int gatt_write_sync_timeout(uint16_t handle, const uint8_t *buf, uint16_t len, uint32_t timeout_ms)
 {
     if (!handle || !s_ble.connected) return BLE_HS_ENOTCONN;
     xSemaphoreTake(s_ble.op_sem, 0);
     int rc = ble_gattc_write_flat(s_ble.conn_handle, handle, buf, len, on_gatt_write, NULL);
-    return (rc == 0) ? wait_op(5000) : rc;
+    return (rc == 0) ? wait_op(timeout_ms) : rc;
+}
+
+static int gatt_write_sync(uint16_t handle, const uint8_t *buf, uint16_t len)
+{
+    return gatt_write_sync_timeout(handle, buf, len, 5000);
+}
+
+static int gatt_write_chr_auto(const chr_info_t *c, const char *what, const uint8_t *buf, uint16_t len, uint32_t timeout_ms)
+{
+    if (!c->val_handle || !s_ble.connected) return BLE_HS_ENOTCONN;
+    uint8_t props = c->properties;
+    int rc;
+    if ((props & BLE_GATT_CHR_PROP_WRITE_NO_RSP) && !(props & BLE_GATT_CHR_PROP_WRITE)) {
+        rc = ble_gattc_write_no_rsp_flat(s_ble.conn_handle, c->val_handle, buf, len);
+    } else {
+        rc = gatt_write_sync_timeout(c->val_handle, buf, len, timeout_ms);
+    }
+    if (rc != 0 && what) {
+        ESP_LOGD(TAG, "%s write (props=0x%02x) rc=%d", what, props, rc);
+    }
+    return rc;
 }
 
 /* Write to BT_AUTH_CHAR: use write-without-response only if the characteristic
@@ -605,7 +755,9 @@ static int gap_event_cb(struct ble_gap_event *ev, void *arg)
         bool is_honda = is_honda_adv_name(name);
         if (!is_honda && fields.uuids128) {
             for (int i = 0; i < fields.num_uuids128; i++) {
-                if (ble_uuid_cmp(&fields.uuids128[i].u, &UUID_GEN_DATA_SVC.u) == 0) {
+                if (ble_uuid_cmp(&fields.uuids128[i].u, &UUID_GEN_DATA_SVC.u) == 0 ||
+                    ble_uuid_cmp(&fields.uuids128[i].u, &UUID_REMOTE_CTRL_SVC.u) == 0 ||
+                    ble_uuid_cmp(&fields.uuids128[i].u, &UUID_DIAG_CTRL_SVC.u) == 0) {
                     is_honda = true; break;
                 }
             }
@@ -680,7 +832,12 @@ static int gap_event_cb(struct ble_gap_event *ev, void *arg)
         bs->power_watts = 0;
         bs->voltage_v = 0;
         bs->current_a = 0.0f;
+        bs->poll_warnings_mask = 0;
+        bs->poll_faults_mask = 0;
+        bs->supports_remote_start = false;
+        bs->supports_eco_control = false;
         bridge_state_unlock();
+        s_ble.active_model = NULL;
         bridge_state_recompute_warnings();
         if (s_worker_task) xTaskNotifyGive(s_worker_task);
         return 0;
@@ -688,6 +845,47 @@ static int gap_event_cb(struct ble_gap_event *ev, void *arg)
     case BLE_GAP_EVENT_NOTIFY_RX: {
         uint16_t h = ev->notify_rx.attr_handle;
         uint16_t len = OS_MBUF_PKTLEN(ev->notify_rx.om);
+        /* Poll architecture notifications */
+        if (s_ble.is_poll_session) {
+            if (h == s_ble.chr_diag_resp.val_handle && h != 0 && len > 0) {
+                poll_diag_pkt_t pkt;
+                memset(&pkt, 0, sizeof(pkt));
+                pkt.len = len > sizeof(pkt.data) ? (uint8_t)sizeof(pkt.data) : (uint8_t)len;
+                os_mbuf_copydata(ev->notify_rx.om, 0, pkt.len, pkt.data);
+                if (s_ble.diag_q) {
+                    if (xQueueSend(s_ble.diag_q, &pkt, 0) != pdTRUE) {
+                        poll_diag_pkt_t drop;
+                        xQueueReceive(s_ble.diag_q, &drop, 0);
+                        xQueueSend(s_ble.diag_q, &pkt, 0);
+                    }
+                }
+                return 0;
+            }
+            if (h == s_ble.chr_rc_eng_status.val_handle && h != 0 && len >= 4) {
+                uint8_t stbuf[8] = {0};
+                uint16_t clen = len > sizeof(stbuf) ? sizeof(stbuf) : len;
+                os_mbuf_copydata(ev->notify_rx.om, 0, clen, stbuf);
+                bool now_running = (stbuf[1] != 0);
+                uint16_t volts = stbuf[3];
+                bool changed = false;
+                bridge_state_lock();
+                bridge_state_t *bs = bridge_state_ptr();
+                if (bs->engine_running != now_running) changed = true;
+                bs->engine_running = now_running;
+                bs->voltage_v = volts;
+                bs->last_telemetry_ms = esp_timer_get_time() / 1000;
+                bs->last_honda_seen_ms = bs->last_telemetry_ms;
+                bridge_state_unlock();
+                bridge_state_recompute_warnings();
+                if (changed) {
+                    event_log_add("GEN", "Engine state -> %s (ev=%u err=%u V=%u)",
+                                  now_running ? "RUNNING" : "STOPPED",
+                                  stbuf[0], stbuf[2], (unsigned)volts);
+                }
+                return 0;
+            }
+            return 0;
+        }
         uint8_t ch = CH_UNK;
         if (h == s_ble.chr_resp.val_handle && h != 0) ch = CH_RESP;
         else if (h == s_ble.chr_can.val_handle && h != 0) ch = CH_CAN;
@@ -882,6 +1080,621 @@ static void execute_eco_command(bool on, const char *src)
                          on ? FUNC_ECO_ON : FUNC_ECO_OFF, ECO_CMD_TRIES, src);
 }
 
+/* ===================== Poll Architecture Implementation ===================== */
+
+static char hex_nibble_upper(uint8_t v)
+{
+    v &= 0x0F;
+    return (v < 10) ? (char)('0' + v) : (char)('A' + (v - 10));
+}
+
+static int hex_char_val(uint8_t c)
+{
+    if (c >= '0' && c <= '9') return (int)(c - '0');
+    if (c >= 'A' && c <= 'F') return (int)(c - 'A' + 10);
+    if (c >= 'a' && c <= 'f') return (int)(c - 'a' + 10);
+    return -1;
+}
+
+static void poll_build_diag_cmd(uint8_t out[10], char group, const char pos[2])
+{
+    out[0] = 0x01;
+    out[1] = 0x42;
+    out[2] = (uint8_t)group;
+    out[3] = (uint8_t)pos[0];
+    out[4] = (uint8_t)pos[1];
+    out[5] = 0x30;
+    out[6] = 0x30;
+    uint8_t cksum = 0;
+    for (int i = 1; i <= 6; i++) cksum ^= out[i];
+    out[7] = (uint8_t)hex_nibble_upper(cksum >> 4);
+    out[8] = (uint8_t)hex_nibble_upper(cksum & 0x0F);
+    out[9] = 0x04;
+}
+
+static bool poll_verify_diag_cksum(const uint8_t d[10])
+{
+    uint8_t cksum = 0;
+    for (int i = 1; i <= 6; i++) cksum ^= d[i];
+    return d[7] == (uint8_t)hex_nibble_upper(cksum >> 4) &&
+           d[8] == (uint8_t)hex_nibble_upper(cksum & 0x0F);
+}
+
+static bool poll_read_diagnostic(char group, const char pos[2], uint8_t *out_byte)
+{
+    if (s_ble.poll_shutting_down || !s_ble.connected || !s_ble.diag_q) return false;
+
+    uint8_t cmd[10];
+    poll_build_diag_cmd(cmd, group, pos);
+
+    for (int attempt = 0; attempt < 3; attempt++) {
+        if (s_ble.poll_shutting_down || !s_ble.connected) return false;
+
+        /* Drain stale queued responses before issuing a new request */
+        poll_diag_pkt_t stale;
+        while (xQueueReceive(s_ble.diag_q, &stale, 0) == pdTRUE) {}
+
+        int wrc = gatt_write_chr_auto(&s_ble.chr_diag_cmd, "diag cmd", cmd, sizeof(cmd), 1000);
+        bool write_ok = (wrc == 0);
+        if (s_ble.poll_shutting_down || !s_ble.connected) return false;
+
+        vTaskDelay(pdMS_TO_TICKS(100));
+
+        /* Check up to 5 responses, discarding stale/mismatched frames */
+        for (int resp_try = 0; resp_try < 5; resp_try++) {
+            uint32_t to_ms = (resp_try == 0) ? (write_ok ? 2000 : 1000) : 500;
+            poll_diag_pkt_t pkt;
+            if (xQueueReceive(s_ble.diag_q, &pkt, pdMS_TO_TICKS(to_ms)) != pdTRUE) {
+                break; /* timeout: retry write */
+            }
+            if (pkt.len < 11) continue; /* need 1 leading byte + 10 frame bytes */
+            const uint8_t *d = pkt.data + 1;
+            if (!poll_verify_diag_cksum(d)) continue;
+            if (d[2] != (uint8_t)group || d[3] != (uint8_t)pos[0] || d[4] != (uint8_t)pos[1]) {
+                continue; /* stale response for another register */
+            }
+            int hi = hex_char_val(d[5]);
+            int lo = hex_char_val(d[6]);
+            if (hi < 0 || lo < 0) continue;
+            *out_byte = (uint8_t)((hi << 4) | lo);
+            return true;
+        }
+        vTaskDelay(pdMS_TO_TICKS(200));
+    }
+    return false;
+}
+
+static bool poll_read_regs(const char *const regs[][2], size_t count, uint8_t *out)
+{
+    for (size_t i = 0; i < count; i++) {
+        if (!poll_read_diagnostic(regs[i][0][0], regs[i][1], &out[i])) return false;
+    }
+    return true;
+}
+
+static uint16_t be_u16(const uint8_t *b) { return (uint16_t)(((uint16_t)b[0] << 8) | b[1]); }
+static int16_t be_s16(const uint8_t *b)  { return (int16_t)be_u16(b); }
+static uint32_t be_u32(const uint8_t *b) {
+    return ((uint32_t)b[0] << 24) | ((uint32_t)b[1] << 16) | ((uint32_t)b[2] << 8) | b[3];
+}
+
+static bool poll_read_cycle(const honda_model_spec_t *spec)
+{
+    uint8_t engine_unit = spec ? spec->engine_unit : ENG_UNIT_Z44A;
+    int ok_count = 0;
+    uint32_t hours_to_cache = 0;
+    uint8_t fuel_to_cache = 255;
+    bool alerts_changed = false;
+    bool eco_changed = false;
+    bool eco_now = false;
+
+    uint8_t buf[8];
+
+    if (engine_unit == ENG_UNIT_Z44A) {
+        /* EU2200i */
+        static const char *const r_hrs[][2] = { {"B","00"}, {"B","01"} };
+        static const char *const r_cur[][2] = { {"B","13"}, {"B","14"} };
+        static const char *const r_pwr[][2] = { {"B","17"}, {"B","18"} };
+        static const char *const r_eco[][2] = { {"B","19"} };
+        static const char *const r_wrn[][2] = { {"C","10"} };
+        static const char *const r_flt[][2] = { {"D","10"}, {"D","11"} };
+
+        if (poll_read_regs(r_hrs, 2, buf)) {
+            int16_t h = be_s16(buf);
+            if (h >= 0) {
+                bridge_state_lock();
+                bridge_state_ptr()->runtime_hours = (uint32_t)h;
+                bridge_state_unlock();
+                hours_to_cache = (uint32_t)h;
+            }
+            ok_count++;
+        }
+        if (poll_read_regs(r_cur, 2, buf)) {
+            float a = (float)be_s16(buf) / 10.0f;
+            if (a >= 0.0f && a <= 50.0f) {
+                bridge_state_lock();
+                bridge_state_ptr()->current_a = a;
+                bridge_state_unlock();
+            }
+            ok_count++;
+        }
+        if (poll_read_regs(r_pwr, 2, buf)) {
+            int32_t w = (int32_t)be_s16(buf) * 10;
+            if (w >= 0 && w <= 10000) {
+                bridge_state_lock();
+                bridge_state_ptr()->power_watts = (uint16_t)w;
+                bridge_state_unlock();
+            }
+            ok_count++;
+        }
+        if (poll_read_regs(r_eco, 1, buf)) {
+            bool e = ((buf[0] & 1) == 0);
+            bridge_state_lock();
+            bridge_state_t *bs = bridge_state_ptr();
+            if (bs->eco_mode != e) { eco_changed = true; eco_now = e; }
+            bs->eco_mode = e;
+            bridge_state_unlock();
+            ok_count++;
+        }
+        if (poll_read_regs(r_wrn, 1, buf)) {
+            uint64_t wm = buf[0];
+            bridge_state_lock();
+            bridge_state_t *bs = bridge_state_ptr();
+            if (bs->poll_warnings_mask != wm) { alerts_changed = true; bs->poll_warnings_mask = wm; }
+            bridge_state_unlock();
+            ok_count++;
+        }
+        if (poll_read_regs(r_flt, 2, buf)) {
+            uint64_t fm = be_u16(buf);
+            bridge_state_lock();
+            bridge_state_t *bs = bridge_state_ptr();
+            if (bs->poll_faults_mask != fm) { alerts_changed = true; bs->poll_faults_mask = fm; }
+            bridge_state_unlock();
+            ok_count++;
+        }
+    } else if (engine_unit == ENG_UNIT_Z37A) {
+        /* EU7000is */
+        static const char *const r_hrs[][2] = { {"B","00"}, {"B","01"} };
+        static const char *const r_cur[][2] = { {"B","10"}, {"B","11"}, {"B","20"}, {"B","21"} };
+        static const char *const r_pwr[][2] = { {"B","36"}, {"B","37"} };
+        static const char *const r_eco[][2] = { {"B","16"} };
+        static const char *const r_flvl[][2] = { {"B","40"} };
+        static const char *const r_frem[][2] = { {"B","41"}, {"B","42"} };
+        static const char *const r_wrn[][2] = { {"C","10"}, {"C","11"} };
+        static const char *const r_flt[][2] = {
+            {"D","10"}, {"D","11"}, {"D","12"}, {"D","13"}, {"D","14"}, {"D","15"}, {"D","16"}
+        };
+
+        if (poll_read_regs(r_hrs, 2, buf)) {
+            uint16_t h = be_u16(buf);
+            bridge_state_lock();
+            bridge_state_ptr()->runtime_hours = h;
+            bridge_state_unlock();
+            hours_to_cache = h;
+            ok_count++;
+        }
+        if (poll_read_regs(r_cur, 4, buf)) {
+            float a = (float)(be_u16(buf) + be_u16(buf + 2)) * 0.1f;
+            if (a < 0.6f) a = 0.0f;
+            if (a <= 50.0f) {
+                bridge_state_lock();
+                bridge_state_ptr()->current_a = roundf(a * 10.0f) / 10.0f;
+                bridge_state_unlock();
+            }
+            ok_count++;
+        }
+        if (poll_read_regs(r_pwr, 2, buf)) {
+            uint16_t w = be_u16(buf);
+            if (w < 300) w = 0;
+            if (w <= 10000) {
+                bridge_state_lock();
+                bridge_state_ptr()->power_watts = w;
+                bridge_state_unlock();
+            }
+            ok_count++;
+        }
+        if (poll_read_regs(r_eco, 1, buf)) {
+            bool e = (buf[0] == 0 || buf[0] == 2);
+            bridge_state_lock();
+            bridge_state_t *bs = bridge_state_ptr();
+            if (bs->eco_mode != e) { eco_changed = true; eco_now = e; }
+            bs->eco_mode = e;
+            bridge_state_unlock();
+            ok_count++;
+        }
+        if (poll_read_regs(r_flvl, 1, buf)) {
+            bridge_state_lock();
+            bridge_state_t *bs = bridge_state_ptr();
+            if (buf[0] == 0xFF) {
+                bs->fuel_valid = false;
+            } else {
+                int pct = (int)lroundf(((float)buf[0] * 0.1f / Z37A_FUEL_TANK_LITERS) * 100.0f);
+                if (pct < 0) pct = 0;
+                if (pct > 100) pct = 100;
+                bs->fuel_pct = (uint8_t)pct;
+                bs->fuel_valid = true;
+                fuel_to_cache = bs->fuel_pct;
+            }
+            bridge_state_unlock();
+            ok_count++;
+        }
+        if (poll_read_regs(r_frem, 2, buf)) {
+            uint16_t raw = be_u16(buf);
+            if (raw != 0xFFFF) {
+                uint32_t mins = (uint32_t)lroundf((float)raw * 6.0f);
+                if (mins <= 1440) {
+                    bridge_state_lock();
+                    bridge_state_ptr()->fuel_remaining_min = (uint16_t)mins;
+                    bridge_state_unlock();
+                }
+            }
+            ok_count++;
+        }
+        if (poll_read_regs(r_wrn, 2, buf)) {
+            uint64_t wm = be_u16(buf);
+            bridge_state_lock();
+            bridge_state_t *bs = bridge_state_ptr();
+            if (bs->poll_warnings_mask != wm) { alerts_changed = true; bs->poll_warnings_mask = wm; }
+            bridge_state_unlock();
+            ok_count++;
+        }
+        if (poll_read_regs(r_flt, 7, buf)) {
+            uint64_t fm = 0;
+            for (int i = 0; i < 7; i++) fm = (fm << 8) | buf[i];
+            bridge_state_lock();
+            bridge_state_t *bs = bridge_state_ptr();
+            if (bs->poll_faults_mask != fm) { alerts_changed = true; bs->poll_faults_mask = fm; }
+            bridge_state_unlock();
+            ok_count++;
+        }
+    } else if (engine_unit == ENG_UNIT_Z23W) {
+        /* EM5000SX / EM6500SX */
+        static const char *const r_hrs[][2] = { {"0","50"}, {"0","51"}, {"0","52"}, {"0","53"} };
+        static const char *const r_cur[][2] = { {"0","D2"}, {"0","D3"} };
+        static const char *const r_vlg[][2] = { {"0","00"}, {"0","01"}, {"0","02"}, {"0","03"} };
+        static const char *const r_eco[][2] = { {"0","E6"} };
+        float amps = -1.0f;
+
+        if (poll_read_regs(r_hrs, 4, buf)) {
+            uint32_t h = (uint32_t)lroundf((float)be_u32(buf) * 0.256f / 3600.0f);
+            if (h <= 100000) {
+                bridge_state_lock();
+                bridge_state_ptr()->runtime_hours = h;
+                bridge_state_unlock();
+                hours_to_cache = h;
+            }
+            ok_count++;
+        }
+        if (poll_read_regs(r_cur, 2, buf)) {
+            amps = (float)be_u16(buf) * 5.0f * 49.915f / 1024.0f;
+            if (amps >= 0.0f && amps <= 50.0f) {
+                bridge_state_lock();
+                bridge_state_ptr()->current_a = roundf(amps * 10.0f) / 10.0f;
+                bridge_state_unlock();
+            }
+            ok_count++;
+        }
+        if (amps >= 0.0f && poll_read_regs(r_vlg, 4, buf)) {
+            float v1 = (float)be_u16(buf) * 5.0f / 64.0f;
+            float v2 = (float)be_u16(buf + 2) * 5.0f / 64.0f;
+            float w = ((v1 + v2) * 0.5f) * amps;
+            uint16_t wi = (w < 50.0f) ? 0 : (uint16_t)lroundf(w);
+            if (wi <= 10000) {
+                bridge_state_lock();
+                bridge_state_t *bs = bridge_state_ptr();
+                bs->power_watts = wi;
+                if (bs->voltage_v == 0 && (v1 + v2) > 1.0f) {
+                    bs->voltage_v = (uint16_t)lroundf((v1 + v2) * 0.5f);
+                }
+                bridge_state_unlock();
+            }
+            ok_count++;
+        }
+        if (poll_read_regs(r_eco, 1, buf)) {
+            bool e = (buf[0] == 1);
+            bridge_state_lock();
+            bridge_state_t *bs = bridge_state_ptr();
+            if (bs->eco_mode != e) { eco_changed = true; eco_now = e; }
+            bs->eco_mode = e;
+            bridge_state_unlock();
+            ok_count++;
+        }
+    }
+
+    if (ok_count > 0) {
+        bridge_state_lock();
+        int64_t now_ms = esp_timer_get_time() / 1000;
+        bridge_state_ptr()->last_telemetry_ms = now_ms;
+        bridge_state_ptr()->last_honda_seen_ms = now_ms;
+        bridge_state_unlock();
+        bridge_state_recompute_warnings();
+        if (alerts_changed) log_active_alerts();
+        if (eco_changed) event_log_add("GEN", "Eco mode -> %s", eco_now ? "ECO" : "REGULAR");
+        if (hours_to_cache > 0 || fuel_to_cache <= 100) {
+            app_config_update_cached_metrics(hours_to_cache, fuel_to_cache);
+        }
+    }
+    return ok_count > 0;
+}
+
+static void poll_execute_stop(const char *src)
+{
+    if (!s_ble.connected || !s_ble.chr_rc_eng_ctrl.val_handle) {
+        event_log_add("STOP", "Poll stop ignored (not connected / no 066B0002)");
+        return;
+    }
+    s_ble.poll_shutting_down = true;
+    uint8_t cmd[1] = { 0x00 };
+    int sent = 0;
+    for (int i = 0; i < POLL_STOP_ATTEMPTS && s_ble.connected; i++) {
+        int rc = gatt_write_chr_auto(&s_ble.chr_rc_eng_ctrl, "poll stop", cmd, 1, 1000);
+        if (rc != 0) {
+            event_log_add("STOP", "Poll stop (src=%s) ended after %d tries (rc=%d, likely shut off)", src, sent, rc);
+            return;
+        }
+        sent++;
+        vTaskDelay(pdMS_TO_TICKS(100));
+    }
+    event_log_add("STOP", "Poll stop sent (%d tries, src=%s)", sent, src);
+    s_ble.poll_shutting_down = false;
+}
+
+static void poll_execute_start(const char *src)
+{
+#ifdef CONFIG_BRIDGE_ALLOW_REMOTE_START
+    if (!s_ble.connected || !s_ble.chr_rc_eng_ctrl.val_handle ||
+        !s_ble.active_model || !s_ble.active_model->remote_start) {
+        event_log_add("START", "Poll start rejected (src=%s, model=%s)",
+                      src, s_ble.active_model ? s_ble.active_model->name : "Unknown");
+        return;
+    }
+    uint8_t cmd[1] = { 0x01 };
+    int rc = gatt_write_chr_auto(&s_ble.chr_rc_eng_ctrl, "poll start", cmd, 1, 5000);
+    event_log_add("START", "Poll remote start (src=%s, model=%s) rc=%d",
+                  src, s_ble.active_model->name, rc);
+#else
+    event_log_add("START", "Poll start ignored (src=%s): BRIDGE_ALLOW_REMOTE_START=n", src);
+#endif
+}
+
+static void poll_execute_eco(bool on, const char *src)
+{
+    if (!s_ble.connected || !s_ble.active_model || !s_ble.active_model->eco_control) {
+        event_log_add("ECO", "Poll ECO %s ignored (src=%s): model %s has no BLE ECO control",
+                      on ? "ON" : "OFF", src,
+                      s_ble.active_model ? s_ble.active_model->name : "Unknown");
+        return;
+    }
+    if (!s_ble.chr_req.val_handle) {
+        event_log_add("ECO", "Poll ECO ignored (src=%s): 01B60002 not present", src);
+        return;
+    }
+    uint16_t func = on ? POLL_FUNC_START_ECO : POLL_FUNC_STOP_ECO;
+    uint8_t pkt[14] = {0};
+    pkt[0] = 0x01;
+    pkt[1] = (uint8_t)((func >> 8) & 0xFF);
+    pkt[2] = (uint8_t)(func & 0xFF);
+    int rc = gatt_write_chr_auto(&s_ble.chr_req, "poll eco", pkt, sizeof(pkt), 5000);
+    event_log_add("ECO", "Poll ECO %s (0x%04X, src=%s) rc=%d", on ? "ON" : "OFF", func, src, rc);
+}
+
+static bool is_att_auth_error(int rc)
+{
+    if (rc < BLE_HS_ERR_ATT_BASE) return false;
+    int att = rc - BLE_HS_ERR_ATT_BASE;
+    return (att == BLE_ATT_ERR_READ_NOT_PERMITTED ||
+            att == BLE_ATT_ERR_INSUFFICIENT_AUTHEN ||
+            att == BLE_ATT_ERR_INSUFFICIENT_AUTHOR ||
+            att == BLE_ATT_ERR_INSUFFICIENT_ENC);
+}
+
+static bool run_poll_session(const gen_cfg_t *gcfg)
+{
+    s_ble.is_poll_session = true;
+    s_ble.poll_shutting_down = false;
+
+    xSemaphoreTake(s_ble.op_sem, 0);
+    ble_gattc_disc_all_chrs(s_ble.conn_handle, s_ble.rc_svc_start, s_ble.rc_svc_end, on_disc_chr, NULL);
+    wait_op(8000);
+
+    xSemaphoreTake(s_ble.op_sem, 0);
+    ble_gattc_disc_all_chrs(s_ble.conn_handle, s_ble.diag_svc_start, s_ble.diag_svc_end, on_disc_chr, NULL);
+    wait_op(8000);
+
+    if (s_ble.gen_svc_start && s_ble.gen_svc_end) {
+        xSemaphoreTake(s_ble.op_sem, 0);
+        ble_gattc_disc_all_chrs(s_ble.conn_handle, s_ble.gen_svc_start, s_ble.gen_svc_end, on_disc_chr, NULL);
+        wait_op(8000);
+    }
+
+    if (!s_ble.chr_rc_auth.val_handle || !s_ble.chr_diag_cmd.val_handle || !s_ble.chr_diag_resp.val_handle) {
+        event_log_add("BLE", "Poll missing chars: auth=%u cmd=%u resp=%u",
+                      (unsigned)s_ble.chr_rc_auth.val_handle,
+                      (unsigned)s_ble.chr_diag_cmd.val_handle,
+                      (unsigned)s_ble.chr_diag_resp.val_handle);
+        if (s_ble.connected) ble_gap_terminate(s_ble.conn_handle, BLE_ERR_REM_USER_CONN_TERM);
+        return false;
+    }
+
+    if (s_ble.diag_q) xQueueReset(s_ble.diag_q);
+    subscribe_logged("diag_resp", &s_ble.chr_diag_resp, s_ble.diag_svc_end);
+    if (s_ble.chr_rc_eng_status.val_handle) {
+        subscribe_logged("eng_status", &s_ble.chr_rc_eng_status, s_ble.rc_svc_end);
+    }
+
+    /* Step 1: Read guest validity (optional) */
+    if (s_ble.chr_rc_chg_pass.val_handle) {
+        xSemaphoreTake(s_ble.op_sem, 0);
+        if (ble_gattc_read(s_ble.conn_handle, s_ble.chr_rc_chg_pass.val_handle, on_gatt_read, NULL) == 0) {
+            wait_op(5000);
+        }
+    }
+
+    /* Step 2: Two-step auth on 066B0006 (9-byte zero priming + 9-byte owner unlock).
+     * Never retry on failure to avoid Honda's ~10-attempt lockout. */
+    const honda_model_spec_t *guess = honda_model_lookup_by_serial(gcfg->name);
+    const char *pwd = (guess && !guess->requires_password && gcfg->password[0] == '\0')
+                      ? "00000000" : gcfg->password;
+    set_ble_status(BLE_ST_AUTHENTICATING, "Unlocking Poll generator...");
+    uint8_t zero_frame[9] = {0}, unlock_frame[9];
+    build_unlock_frame(unlock_frame, pwd);
+    int rc = gatt_write_chr_auto(&s_ble.chr_rc_auth, "poll zero frame", zero_frame, 9, 5000);
+    if (rc == 0) {
+        vTaskDelay(pdMS_TO_TICKS(50));
+        rc = gatt_write_chr_auto(&s_ble.chr_rc_auth, "poll unlock frame", unlock_frame, 9, 5000);
+    }
+    vTaskDelay(pdMS_TO_TICKS(200));
+    if (rc != 0 || !s_ble.connected) {
+        event_log_add("AUTH", "Poll auth write failed rc=%d", rc);
+        if (s_ble.connected) ble_gap_terminate(s_ble.conn_handle, BLE_ERR_REM_USER_CONN_TERM);
+        return false;
+    }
+
+    /* Step 3: Read serial number (066B0005). Only readable after valid unlock. */
+    char serial_str[24] = {0};
+    if (s_ble.chr_rc_serial.val_handle) {
+        xSemaphoreTake(s_ble.op_sem, 0);
+        rc = ble_gattc_read(s_ble.conn_handle, s_ble.chr_rc_serial.val_handle, on_gatt_read, NULL);
+        int rstat = (rc == 0) ? wait_op(5000) : rc;
+        if (rstat != 0) {
+            if (is_att_auth_error(rstat)) {
+                bool locked = false;
+                app_config_record_auth_failure(&locked);
+                event_log_add("AUTH", "Poll serial read rejected (rc=0x%x): wrong PIN%s",
+                              rstat, locked ? " (LOCKED)" : "");
+                if (locked) set_ble_status(BLE_ST_AUTH_LOCKED, "Paused after 2 auth failures");
+            } else {
+                event_log_add("BLE", "Poll serial read failed (rc=0x%x)", rstat);
+            }
+            if (s_ble.connected) ble_gap_terminate(s_ble.conn_handle, BLE_ERR_REM_USER_CONN_TERM);
+            return false;
+        }
+        if (s_ble.read_len > 0) {
+            size_t n = 0;
+            while (n < s_ble.read_len && n < sizeof(serial_str) - 1 &&
+                   s_ble.read_buf[n] != '\0' && s_ble.read_buf[n] != ' ') {
+                serial_str[n] = (char)s_ble.read_buf[n];
+                n++;
+            }
+            serial_str[n] = '\0';
+        }
+    }
+
+    const honda_model_spec_t *spec = honda_model_lookup_by_serial(serial_str);
+    if (!spec) spec = guess;
+    s_ble.active_model = spec;
+
+    /* Step 4: Verify control sequence profile ID (066B0004) - READ ONLY, never write! */
+    if (spec && spec->has_control_seq && s_ble.chr_rc_ctrl_seq.val_handle) {
+        xSemaphoreTake(s_ble.op_sem, 0);
+        if (ble_gattc_read(s_ble.conn_handle, s_ble.chr_rc_ctrl_seq.val_handle, on_gatt_read, NULL) == 0 &&
+            wait_op(5000) == 0 && s_ble.read_len > 0) {
+            if (s_ble.read_buf[0] != spec->control_seq[0]) {
+                event_log_add("BLE", "Poll ctrl_seq profile mismatch: got 0x%02x expected 0x%02x (left untouched)",
+                              s_ble.read_buf[0], spec->control_seq[0]);
+            }
+        }
+    }
+
+    /* Step 5: Read firmware version (B4EF0004, 2 bytes BCD -> a.b.c.d) */
+    char fw_str[16] = "unknown";
+    if (s_ble.chr_diag_fw_ver.val_handle) {
+        xSemaphoreTake(s_ble.op_sem, 0);
+        if (ble_gattc_read(s_ble.conn_handle, s_ble.chr_diag_fw_ver.val_handle, on_gatt_read, NULL) == 0 &&
+            wait_op(5000) == 0 && s_ble.read_len >= 2) {
+            snprintf(fw_str, sizeof(fw_str), "%u.%u.%u.%u",
+                     (s_ble.read_buf[0] >> 4) & 0x0F, s_ble.read_buf[0] & 0x0F,
+                     (s_ble.read_buf[1] >> 4) & 0x0F, s_ble.read_buf[1] & 0x0F);
+        }
+    }
+
+    app_config_reset_auth_lock();
+    bridge_state_lock();
+    bridge_state_t *bs = bridge_state_ptr();
+    bs->honda_connected = true;
+    bs->is_poll_protocol = true;
+    bs->ecu_error_mask = 0;
+    bs->inv_error_mask = 0;
+    bs->bt_error_mask = 0;
+    bs->poll_warnings_mask = 0;
+    bs->poll_faults_mask = 0;
+    bs->last_honda_seen_ms = esp_timer_get_time() / 1000;
+    if (serial_str[0]) strlcpy(bs->serial, serial_str, sizeof(bs->serial));
+    strlcpy(bs->model, spec ? spec->name : "Unknown", sizeof(bs->model));
+    bs->max_power_watts = spec ? spec->max_power_watts : 0;
+    bs->supports_remote_start = spec ? spec->remote_start : false;
+    bs->supports_eco_control = spec ? spec->eco_control : false;
+    bs->poll_engine_unit = spec ? spec->engine_unit : ENG_UNIT_Z44A;
+    if (spec && !spec->fuel_sensor) bs->fuel_valid = false;
+    bridge_state_unlock();
+
+    board_hw_set_led(true);
+    char detail[64];
+    snprintf(detail, sizeof(detail), "Polling %s (fw %s)", spec ? spec->name : "Poll", fw_str);
+    set_ble_status(BLE_ST_STREAMING, detail);
+    event_log_add("BLE", "Connected to Honda Poll (%s, model=%s, fw=%s)",
+                  serial_str[0] ? serial_str : gcfg->name,
+                  spec ? spec->name : "Unknown", fw_str);
+
+    s_ble.stop_requested = false;
+    s_ble.start_requested = false;
+    s_ble.eco_requested = -1;
+
+    int consec_fails = 0;
+    int64_t next_poll_ms = 0;
+
+    while (s_ble.connected && !s_ble.reconnect_requested && !s_ble.ui_scan_requested) {
+        if (s_ble.stop_requested) {
+            s_ble.stop_requested = false;
+            poll_execute_stop(s_ble.stop_source);
+            if (!s_ble.connected) break;
+        }
+        if (s_ble.start_requested) {
+            s_ble.start_requested = false;
+            poll_execute_start(s_ble.start_source);
+            if (!s_ble.connected) break;
+        }
+        if (s_ble.eco_requested >= 0) {
+            int e = s_ble.eco_requested;
+            s_ble.eco_requested = -1;
+            poll_execute_eco(e == 1, s_ble.eco_source);
+            if (!s_ble.connected) break;
+        }
+
+        int64_t now_ms = esp_timer_get_time() / 1000;
+        if (now_ms >= next_poll_ms) {
+            bool ok = poll_read_cycle(spec);
+            if (ok) {
+                consec_fails = 0;
+            } else if (s_ble.connected) {
+                consec_fails++;
+                if (consec_fails >= POLL_FAIL_RECONNECT) {
+                    event_log_add("BLE", "Poll: %d consecutive read cycles failed; reconnecting", consec_fails);
+                    break;
+                }
+            }
+            next_poll_ms = esp_timer_get_time() / 1000 + POLL_INTERVAL_MS;
+        }
+
+        int64_t wait_ms = next_poll_ms - (esp_timer_get_time() / 1000);
+        if (wait_ms < 50) wait_ms = 50;
+        if (wait_ms > 500) wait_ms = 500;
+        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS((uint32_t)wait_ms));
+    }
+
+    s_ble.poll_shutting_down = true;
+    if (s_ble.connected) {
+        /* Best-effort unsubscribe before disconnect */
+        uint8_t off[2] = {0x00, 0x00};
+        if (s_ble.chr_diag_resp.cccd_handle) gatt_write_sync_timeout(s_ble.chr_diag_resp.cccd_handle, off, 2, 1000);
+        if (s_ble.chr_rc_eng_status.cccd_handle) gatt_write_sync_timeout(s_ble.chr_rc_eng_status.cccd_handle, off, 2, 1000);
+        vTaskDelay(pdMS_TO_TICKS(100));
+        ble_gap_terminate(s_ble.conn_handle, BLE_ERR_REM_USER_CONN_TERM);
+    }
+    s_ble.is_poll_session = false;
+    return true;
+}
+
 static bool connect_and_run_session(const gen_cfg_t *gcfg)
 {
     memset(&s_ble.chr_req, 0, sizeof(s_ble.chr_req));
@@ -890,8 +1703,23 @@ static bool connect_and_run_session(const gen_cfg_t *gcfg)
     memset(&s_ble.chr_err, 0, sizeof(s_ble.chr_err));
     memset(&s_ble.chr_auth, 0, sizeof(s_ble.chr_auth));
     memset(&s_ble.chr_serial, 0, sizeof(s_ble.chr_serial));
+    memset(&s_ble.chr_rc_eng_ctrl, 0, sizeof(s_ble.chr_rc_eng_ctrl));
+    memset(&s_ble.chr_rc_eng_status, 0, sizeof(s_ble.chr_rc_eng_status));
+    memset(&s_ble.chr_rc_ctrl_seq, 0, sizeof(s_ble.chr_rc_ctrl_seq));
+    memset(&s_ble.chr_rc_serial, 0, sizeof(s_ble.chr_rc_serial));
+    memset(&s_ble.chr_rc_auth, 0, sizeof(s_ble.chr_rc_auth));
+    memset(&s_ble.chr_rc_chg_pass, 0, sizeof(s_ble.chr_rc_chg_pass));
+    memset(&s_ble.chr_diag_cmd, 0, sizeof(s_ble.chr_diag_cmd));
+    memset(&s_ble.chr_diag_resp, 0, sizeof(s_ble.chr_diag_resp));
+    memset(&s_ble.chr_diag_fw_ver, 0, sizeof(s_ble.chr_diag_fw_ver));
+    memset(&s_ble.chr_diag_unit_op, 0, sizeof(s_ble.chr_diag_unit_op));
     s_ble.gen_svc_start = s_ble.gen_svc_end = 0;
     s_ble.bt_svc_start = s_ble.bt_svc_end = 0;
+    s_ble.rc_svc_start = s_ble.rc_svc_end = 0;
+    s_ble.diag_svc_start = s_ble.diag_svc_end = 0;
+    s_ble.is_poll_session = false;
+    s_ble.poll_shutting_down = false;
+    s_ble.active_model = NULL;
     s_dbg.conn_rx = 0;
     s_ble.last_req_write_ms = 0;
 
@@ -926,7 +1754,19 @@ static bool connect_and_run_session(const gen_cfg_t *gcfg)
 
     xSemaphoreTake(s_ble.op_sem, 0);
     rc = ble_gattc_disc_all_svcs(s_ble.conn_handle, on_disc_svc, NULL);
-    if (rc != 0 || wait_op(8000) != 0 || !s_ble.gen_svc_start || !s_ble.bt_svc_start) {
+    if (rc != 0 || wait_op(8000) != 0) {
+        ble_gap_terminate(s_ble.conn_handle, BLE_ERR_REM_USER_CONN_TERM);
+        return false;
+    }
+
+    /* Auto-detect Push (92CD0001 + 01B60001) vs Poll (066B0001 + B4EF0001) */
+    bool has_push = (s_ble.bt_svc_start != 0 && s_ble.gen_svc_start != 0);
+    bool has_poll = (s_ble.rc_svc_start != 0 && s_ble.diag_svc_start != 0);
+    if (!has_push && has_poll) {
+        return run_poll_session(gcfg);
+    }
+    if (!has_push) {
+        event_log_add("BLE", "No Push (92CD/01B6) or Poll (066B/B4EF) services found");
         ble_gap_terminate(s_ble.conn_handle, BLE_ERR_REM_USER_CONN_TERM);
         return false;
     }
@@ -980,10 +1820,20 @@ static bool connect_and_run_session(const gen_cfg_t *gcfg)
     bridge_state_lock();
     bridge_state_t *bs = bridge_state_ptr();
     bs->honda_connected = true;
+    bs->is_poll_protocol = false;
+    bs->poll_warnings_mask = 0;
+    bs->poll_faults_mask = 0;
     bs->last_honda_seen_ms = esp_timer_get_time() / 1000;
     if (rstat == 0 && s_ble.read_len > 0) {
         strlcpy(bs->serial, (const char *)s_ble.read_buf, sizeof(bs->serial));
     }
+    const honda_model_spec_t *pspec = honda_model_lookup_by_serial(bs->serial[0] ? bs->serial : gcfg->name);
+    s_ble.active_model = pspec;
+    strlcpy(bs->model, pspec ? pspec->name : "EU3200i", sizeof(bs->model));
+    bs->max_power_watts = pspec ? pspec->max_power_watts : 3200;
+    bs->supports_remote_start = false;
+    bs->supports_eco_control = true; /* EU3200i CAN 0x07C0 Eco */
+    bs->poll_engine_unit = ENG_UNIT_Z45A;
     bridge_state_unlock();
 
     send_stream_ctrl(true);
@@ -1058,7 +1908,16 @@ static void ble_worker_task(void *arg)
                generator is found and connected right away. */
             set_ble_status(BLE_ST_SCANNING, "Retry: active scan for generator (12s)");
             struct ble_gap_disc_params adp = { .itvl = 160, .window = 80, .passive = 0 };
-            if (ble_gap_disc(s_own_addr_type, FAST_RETRY_SCAN_MS, &adp, gap_event_cb, NULL) == 0) {
+            int fast_rc = ble_gap_disc(s_own_addr_type, FAST_RETRY_SCAN_MS, &adp, gap_event_cb, NULL);
+            if (fast_rc != 0) {
+                static int64_t last_fast_err_ms;
+                int64_t now_ms = esp_timer_get_time() / 1000;
+                if (now_ms - last_fast_err_ms > 30000) {
+                    last_fast_err_ms = now_ms;
+                    event_log_add("BLE", "ble_gap_disc (active retry) failed rc=%d", fast_rc);
+                }
+            }
+            if (fast_rc == 0) {
                 int64_t deadline = esp_timer_get_time() + (int64_t)(FAST_RETRY_SCAN_MS + 500) * 1000;
                 while (!s_ble.target_seen && !s_ble.ui_scan_requested &&
                        esp_timer_get_time() < deadline) {
@@ -1087,7 +1946,14 @@ static void ble_worker_task(void *arg)
 
         struct ble_gap_disc_params dp = { .itvl = itvl, .window = win, .passive = 1 };
         /* Finite duration so a silently stalled scan is restarted periodically. */
-        if (ble_gap_disc(s_own_addr_type, LOWPOWER_SCAN_REFRESH_MS, &dp, gap_event_cb, NULL) != 0) {
+        int lp_rc = ble_gap_disc(s_own_addr_type, LOWPOWER_SCAN_REFRESH_MS, &dp, gap_event_cb, NULL);
+        if (lp_rc != 0) {
+            static int64_t last_lp_err_ms;
+            int64_t now_ms = esp_timer_get_time() / 1000;
+            if (now_ms - last_lp_err_ms > 30000) {
+                last_lp_err_ms = now_ms;
+                event_log_add("BLE", "ble_gap_disc (low-power) failed rc=%d", lp_rc);
+            }
             vTaskDelay(pdMS_TO_TICKS(2000));
             continue;
         }
@@ -1131,6 +1997,7 @@ static void ensure_nimble_init(void)
 {
     if (s_ble.nimble_inited) return;
     s_ble.op_sem = xSemaphoreCreateBinary();
+    s_ble.diag_q = xQueueCreate(8, sizeof(poll_diag_pkt_t));
     ESP_ERROR_CHECK(nimble_port_init());
     ble_hs_cfg.reset_cb = nimble_on_reset;
     ble_hs_cfg.sync_cb = nimble_on_sync;
@@ -1182,6 +2049,25 @@ void honda_ble_request_stop(const char *source)
     strlcpy(s_ble.stop_source, source ? source : "unknown", sizeof(s_ble.stop_source));
     s_ble.stop_requested = true;
     if (s_worker_task) xTaskNotifyGive(s_worker_task);
+}
+
+void honda_ble_request_start(const char *source)
+{
+    strlcpy(s_ble.start_source, source ? source : "unknown", sizeof(s_ble.start_source));
+    s_ble.start_requested = true;
+    if (s_worker_task) xTaskNotifyGive(s_worker_task);
+}
+
+bool honda_ble_can_remote_start(void)
+{
+    return s_ble.connected && s_ble.is_poll_session &&
+           s_ble.active_model != NULL && s_ble.active_model->remote_start;
+}
+
+const char *honda_ble_model_from_serial(const char *serial)
+{
+    const honda_model_spec_t *spec = honda_model_lookup_by_serial(serial);
+    return spec ? spec->name : "Unknown";
 }
 
 void honda_ble_set_eco(bool on, const char *source)

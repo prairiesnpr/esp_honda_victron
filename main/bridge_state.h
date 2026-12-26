@@ -30,6 +30,12 @@ typedef struct {
     char ble_detail[64];
     bool honda_connected;
     char serial[24];
+    char model[16];
+    bool is_poll_protocol;
+    uint16_t max_power_watts;
+    bool supports_remote_start;
+    bool supports_eco_control;
+    uint8_t poll_engine_unit; /* 0=none/Z45A, 1=Z44A, 2=Z37A, 3=Z23W */
     uint8_t engine_mode;
     bool engine_running;
     bool eco_mode;
@@ -46,6 +52,8 @@ typedef struct {
     uint64_t ecu_error_mask;
     uint64_t inv_error_mask;
     uint64_t bt_error_mask;
+    uint64_t poll_warnings_mask;
+    uint64_t poll_faults_mask;
     int64_t last_telemetry_ms;
     int64_t last_honda_seen_ms;
 

@@ -280,9 +280,28 @@ static void handle_scf_command(uint16_t key, uint16_t comp)
             bridge_state_unlock();
             event_log_add("GX", "GX START (35732) -> canceled pending GX STOP");
         } else {
-            strlcpy(st->last_gx_cmd, "START from GX (ignored: pull-start)", sizeof(st->last_gx_cmd));
-            bridge_state_unlock();
-            event_log_add("GX", "GX START (35732) ignored (pull-start generator)");
+#ifdef CONFIG_BRIDGE_ALLOW_REMOTE_START
+            if (honda_ble_can_remote_start()) {
+                strlcpy(st->last_gx_cmd, "START from GX -> sending BLE start", sizeof(st->last_gx_cmd));
+                bridge_state_unlock();
+                event_log_add("GX", "GX START (35732) -> sending BLE remote start");
+                honda_ble_request_start("Modbus-GX");
+            } else {
+                strlcpy(st->last_gx_cmd, "START from GX (ignored: pull-start)", sizeof(st->last_gx_cmd));
+                bridge_state_unlock();
+                event_log_add("GX", "GX START (35732) ignored (pull-start generator)");
+            }
+#else
+            if (honda_ble_can_remote_start()) {
+                strlcpy(st->last_gx_cmd, "START from GX (ignored: disabled in Kconfig)", sizeof(st->last_gx_cmd));
+                bridge_state_unlock();
+                event_log_add("GX", "GX START (35732) ignored (BRIDGE_ALLOW_REMOTE_START=n)");
+            } else {
+                strlcpy(st->last_gx_cmd, "START from GX (ignored: pull-start)", sizeof(st->last_gx_cmd));
+                bridge_state_unlock();
+                event_log_add("GX", "GX START (35732) ignored (pull-start generator)");
+            }
+#endif
         }
     } else if (key == SCF_SELECT_AUTO_MODE) {
         st->auto_mode_enabled = true;

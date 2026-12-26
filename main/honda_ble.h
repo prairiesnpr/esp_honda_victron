@@ -6,6 +6,12 @@
 esp_err_t honda_ble_start(void);
 bool honda_ble_quick_probe_for_configured(uint32_t timeout_ms);
 void honda_ble_request_stop(const char *source);
+/* Queue remote engine start (only honored when CONFIG_BRIDGE_ALLOW_REMOTE_START
+   is enabled AND connected Poll model supports remote start). */
+void honda_ble_request_start(const char *source);
+bool honda_ble_can_remote_start(void);
+/* Map Honda serial number (or BLE advertised name) to model name. */
+const char *honda_ble_model_from_serial(const char *serial);
 /* Queue Eco ON (true) / Eco OFF = Regular (false). */
 void honda_ble_set_eco(bool on, const char *source);
 void honda_ble_start_ui_scan(void);

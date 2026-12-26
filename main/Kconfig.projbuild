@@ -148,6 +148,16 @@ menu "Honda-Victron Bridge Configuration"
         default 100
         range 15 200
 
+    config BRIDGE_ALLOW_REMOTE_START
+        bool "Allow BLE remote engine start (EXPERIMENTAL, electric-start Poll models only)"
+        default n
+        help
+            When enabled, allows GX START (Modbus DSE key 35732) to send the
+            BLE engine start command (0x01 on 066B0002) ONLY for connected
+            Poll-protocol models that support remote start (EU7000is, EM5000SX,
+            EM6500SX). Pull-start models (EU2200i, EU3200i) never accept start.
+            Leave OFF unless explicitly testing on real electric-start hardware.
+
     config BRIDGE_DEFAULT_ADMIN_PASS
         string "Default Web Config Password (username: admin)"
         default "bridge"
