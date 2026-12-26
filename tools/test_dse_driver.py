@@ -101,10 +101,8 @@ def read_dse_reg(addr):
     if 2049 <= addr <= 2073:
         reg = 0x1111
         # Exact DSE4xxx alarm indices verified against dbus-modbus-client/dse.py
-        if addr == 2055 and STATE["low_fuel_warn"]:
-            reg = (reg & ~0x00F0) | 0x0020  # idx 26 (0x101A Low fuel level) -> nibble 2 = Warning(2)
-        if addr == 2059 and STATE["oil_due"]:
-            reg = (reg & ~0x0F00) | 0x0200  # idx 41 (0x1029 Maintenance due) -> nibble 1 = Warning(2)
+        # 4122 low fuel and 4137 maintenance due are intentionally not raised by the bridge
+        # (any genset warning puts Victron dbus-generator into remote fault and blocks auto-stop).
         if addr == 2072 and STATE["overload_warn"]:
             reg = (reg & ~0x0F00) | 0x0200  # idx 93 (0x105D Generator kW Overload) -> nibble 1 = Warning(2)
         return reg
@@ -196,7 +194,8 @@ def main():
         assert data["/StatusCode"] == 8
         assert abs(data["/Engine/Load"] - 57.8) < 0.2
 
-        # 2. Verify all 3 DSE warnings decode via Victron's alarm register map
+        # 2. Verify the overload warning decodes via Victron's alarm register map,
+        #    and that low fuel / oil due do NOT raise DSE 4122 / 4137
         STATE["low_fuel_warn"] = True
         STATE["oil_due"] = True
         STATE["overload_warn"] = True
@@ -207,11 +206,11 @@ def main():
                 reg.decode(rr.registers)
                 alarms_seen[reg.name] = reg.value
         print("Decoded Victron error_ids:", [x for x in dev.error_ids if x])
-        assert sorted(x for x in dev.error_ids if x) == [("w", 4122), ("w", 4137), ("w", 4189)]
+        assert sorted(x for x in dev.error_ids if x) == [("w", 4189)]
         # Check raw nibbles match Victron's DSE4xxx alarm table
         assert dse.DSE4xxx_Generator.alarm_base == 2049
-        assert rr.registers[2055 - 2049] == 0x1121  # Low fuel (0x101A)
-        assert rr.registers[2059 - 2049] == 0x1211  # Maintenance due (0x1029)
+        assert rr.registers[2055 - 2049] == 0x1111  # Low fuel (0x101A) not raised
+        assert rr.registers[2059 - 2049] == 0x1111  # Maintenance due (0x1029) not raised
         assert rr.registers[2072 - 2049] == 0x1211  # Overload (0x105D)
 
         # 3. Verify Stop Safety
