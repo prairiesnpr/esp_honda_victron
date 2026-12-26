@@ -3,7 +3,6 @@
 #include "honda_ble.h"
 #include "event_log.h"
 #include "honda_alerts.h"
-#include "maint.h"
 #include <string.h>
 #include <stdio.h>
 #include <errno.h>
@@ -31,8 +30,8 @@ static const char *TAG = "modbus_dse";
  *   - victronenergy/dse-modbus-simulator/dse.py, dse_registers.json, dse_alarms.json
  *
  * DSE4xxx old alarm table (reg 2049..2073, 4 nibbles/reg, offset 0x1000 = 4096):
- *   - Index 26 (0x101A / 4122): "Low fuel level"        -> reg 2055, nibble 2 (bits 7..4)
- *   - Index 41 (0x1029 / 4137): "Maintenance due"       -> reg 2059, nibble 1 (bits 11..8)
+ *   - Index 26 (0x101A / 4122): "Low fuel level"        -> reg 2055, nibble 2 (bits 7..4)  (not raised, see below)
+ *   - Index 41 (0x1029 / 4137): "Maintenance due"       -> reg 2059, nibble 1 (bits 11..8)  (not raised, see below)
  *   - Index 93 (0x105D / 4189): "Generator kW Overload" -> reg 2072, nibble 1 (bits 11..8)
  *   Values: 1 = Not active, 2 = Warning ('w'), 3 = Shutdown ('e')
  */
@@ -53,10 +52,17 @@ static uint32_t s_fallback_serial = 3200001;
 /* DSE4xxx alarm table: alarm id 4096+i lives in reg 2049 + i/4.
  * Within a register the first alarm (i%4 == 0) is the top nibble (bits 15..12),
  * so shift = (3 - i%4) * 4. Values: 1 = not active, 2 = warning, 3 = shutdown.
- * Existing derived alarms:
- *   4122 Low fuel level        -> reg 2055 bits 7..4
- *   4137 Maintenance due       -> reg 2059 bits 11..8
+ * Derived alarm raised here:
  *   4189 Generator kW Overload -> reg 2072 bits 11..8
+ *
+ * Intentionally NOT raised:
+ *   4122 Low fuel level (reg 2055 bits 7..4) and 4137 Maintenance due (reg 2059 bits 11..8).
+ * Victron dbus-generator treats any non-empty genset /Error/0/Id, including 'w-'
+ * warnings, as Error #2 (Remote in fault condition) and stops controlling
+ * generator start/stop, which blocks auto-stop at the SOC target. Low fuel and
+ * maintenance due are shown in the web UI instead; for low-fuel alerts use a VRM
+ * alarm rule on the generator fuel tank level.
+ *
  * Honda EU3200i alerts are mapped onto the closest DSE alarms by honda_alerts.c:
  *   low oil -> 4097, oil sensor -> 4113, overheat -> 4098, RPM -> 4101,
  *   starter -> 4102, overvoltage/voltage fault -> 4106, overcurrent -> 4109,
@@ -75,9 +81,7 @@ static void alarm_set(uint16_t *regs, uint16_t alarm_id, uint8_t level)
 static void build_dse_alarm_regs(const bridge_state_t *st, uint16_t regs[25])
 {
     for (int i = 0; i < 25; i++) regs[i] = 0x1111u;
-    if (st->low_fuel_warn) alarm_set(regs, 4122, 2);
-    uint32_t hours = st->runtime_hours;
-    if (st->oil_due || maint_any_overdue(hours)) alarm_set(regs, 4137, 2);
+    /* 4122 low fuel and 4137 maintenance due are deliberately not raised (see above). */
     if (st->overload_warn) alarm_set(regs, 4189, 2);
 
     uint8_t lv[DSE_ALM_COUNT];
