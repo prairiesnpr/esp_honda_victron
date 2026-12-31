@@ -88,6 +88,8 @@ The web UI header shows the running firmware: git commit, build date/time, OTA p
 1. Start the generator, you have 30 seconds to pair the device.
 2. Open the bridge web UI → **Settings → Bluetooth Generator**, tap **Scan BLE**, pick your generator, enter its 8-character Bluetooth code, and save. 
 
+3. To remove the saved generator, use **Settings → Bluetooth Generator → Forget generator**. This clears the generator, its Bluetooth code, and all BLE bonds, then restarts the bridge.
+
 ### 3. Add to the Victron GX
 Both integrations are built into stock Venus OS; nothing needs to be installed on the GX.
 1. **Shelly:** Go to **Settings → Integrations → Shelly Devices** (tap **Refresh** if needed). The bridge should auto-discover and display its IP address. Enable both channels so **Honda Eco** and **Honda Stop** appear in the Switch pane.
@@ -98,6 +100,7 @@ Both integrations are built into stock Venus OS; nothing needs to be installed o
 - Monitor output, fuel level, run hours, and alerts on the GX touchscreen or VRM.
 - Use the GX **Switch pane** to toggle **Honda Eco** or tap **Honda Stop** (always works while the generator is running).
 - **GX stop quirk:** Because the EU3200i has no remote start, the GX's built-in **Generator** stop control (and auto-stop on battery SoC / timer) only activates if Venus OS thinks it started the run. Toggling **Manual start** on the GX (or having auto-start active) won't start the engine, but it enables the GX shutoff so you can stop it from the GX Generator screen or let it auto-stop when charged.
+- **GX overview after a pull-start:** If the generator is started outside the GX, **Devices → Genset** shows it running, but the main overview can show it as stopped. The overview reads the Venus OS generator start/stop service, whose state reflects whether the GX itself requested the run. This is related to the GX stop quirk above; the generator can still be running normally.
 - **Low fuel and maintenance alerts:** Low fuel and maintenance due are shown in the bridge web UI, but they are intentionally not forwarded to the GX as generator alarms. Victron's generator start/stop treats any active generator warning or error as a remote fault and stops controlling start/stop, which can block auto-stop when the battery reaches its charge target. For low-fuel alerts, set a VRM alarm rule on the generator **Fuel tank** level instead.
 
 ## Storage mode and power
