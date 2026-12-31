@@ -284,7 +284,6 @@ static esp_err_t handle_status(httpd_req_t *req)
     cJSON_AddBoolToObject(root, "honda_connected", bs.honda_connected);
     cJSON_AddStringToObject(root, "ble_state", ble_state_str(bs.ble_state));
     cJSON_AddStringToObject(root, "ble_detail", bs.ble_detail);
-    cJSON_AddBoolToObject(root, "auth_locked", cfg.gen.auth_locked);
     cJSON_AddBoolToObject(root, "engine_running", bs.engine_running);
     cJSON_AddBoolToObject(root, "eco_mode", bs.eco_mode);
     cJSON *eco = cJSON_AddObjectToObject(root, "eco");
@@ -716,16 +715,24 @@ static esp_err_t handle_ota(httpd_req_t *req)
     }
 
     uint8_t *buf = malloc(4096);
-    if (!buf) { esp_ota_abort(oh); httpd_resp_send_500(req); return ESP_OK; }
+    if (!buf) {
+        esp_ota_abort(oh);
+        bridge_state_lock(); bridge_state_ptr()->ota_in_progress = false; bridge_state_unlock();
+        httpd_resp_send_500(req);
+        return ESP_OK;
+    }
 
     int rem = req->content_len;
+    int timeouts = 0;
     while (rem > 0) {
         int r = httpd_req_recv(req, (char *)buf, rem > 4096 ? 4096 : rem);
         if (r <= 0) {
-            if (r == HTTPD_SOCK_ERR_TIMEOUT) continue;
+            /* Give up after 3 timeouts in a row so a stalled upload can't hold the server. */
+            if (r == HTTPD_SOCK_ERR_TIMEOUT && ++timeouts < 3) continue;
             err = ESP_FAIL;
             break;
         }
+        timeouts = 0;
         err = esp_ota_write(oh, buf, r);
         if (err != ESP_OK) break;
         rem -= r;
@@ -759,8 +766,17 @@ static esp_err_t handle_admin_pass(httpd_req_t *req)
     cJSON *j = read_json_body(req);
     if (!j) { httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Bad JSON"); return ESP_OK; }
     const char *np = cJSON_GetStringValue(cJSON_GetObjectItem(j, "password"));
-    if (np && strlen(np) >= 4) app_config_set_admin_pass(np);
+    if (!np || strlen(np) < 4) {
+        cJSON_Delete(j);
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Password must be at least 4 characters");
+        return ESP_OK;
+    }
+    esp_err_t err = app_config_set_admin_pass(np);
     cJSON_Delete(j);
+    if (err != ESP_OK) {
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Save failed");
+        return ESP_OK;
+    }
     httpd_resp_sendstr(req, "{\"ok\":true}");
     return ESP_OK;
 }
@@ -839,7 +855,7 @@ static const char INDEX_HTML[] =
 "function setBadge(id,n){var b=document.getElementById(id);b.textContent=n;b.style.display=n>0?'':'none';}"
 "async function api(p,b){var o=b?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)}:{};"
 "var r=await fetch(p,o);if(!r.ok)alert(await r.text());return r.ok?r.json():null;}"
-"var storageLoaded=false;var wifiNames=[];"
+"var storageLoaded=false;var wifiNames=[];var scanItems=[];"
 "function fwText(d){var f=d.firmware||{};return 'Firmware '+(f.version||'?')+' | built '+(f.built||'?')+' | '+(f.partition||'?')+' | '+(f.chip||'?')+' | '+(f.transport||'?');}"
 "async function refresh(){var d=await api('/api/status');if(!d)return;"
 "var fwt=fwText(d);document.getElementById('fw_hdr').textContent=fwt;document.getElementById('fw_info').textContent='Running: '+fwt;"
@@ -858,14 +874,14 @@ static const char INDEX_HTML[] =
 "if(!storageLoaded){document.getElementById('st_en').checked=d.storage.enabled;document.getElementById('st_idle').value=d.storage.idle_min;document.getElementById('st_wake').value=d.storage.wake_min;storageLoaded=true;}"
 "document.getElementById('st_info').textContent='No Honda seen for '+Math.floor(d.storage.no_honda_s/60)+' min (threshold '+d.storage.idle_min+' min)';"
 "var ss=document.getElementById('st_state');ss.textContent=d.storage.enabled?'ON':'OFF';ss.style.color=d.storage.enabled?'#7d7':'#f99';"
-"document.getElementById('gen_info').innerHTML='Paired: <b>'+(d.paired_name||'None')+'</b> ('+(d.paired_mac||'-')+') '+(d.auth_locked?'<b style=color:#f66>AUTH LOCKED</b>':'');"
-"document.getElementById('scan_list').innerHTML=(d.scan_items||[]).map(function(x){return '<div>'+(x.name||'(no name)')+' '+x.mac+' ('+x.rssi+'dBm) <button class=sec onclick=\"pick(\\''+x.mac+'\\',\\''+x.name+'\\',\\''+x.addr_type+'\\')\">Use</button></div>';}).join('');"
+"document.getElementById('gen_info').innerHTML='Paired: <b>'+eh(d.paired_name||'None')+'</b> ('+(d.paired_mac||'-')+') ';"
+"document.getElementById('scan_list').innerHTML=(d.scan_items||[]).map(function(x,i){scanItems[i]=x;return '<div>'+eh(x.name||'(no name)')+' '+x.mac+' ('+x.rssi+'dBm) <button class=sec onclick=\"pickScan('+i+')\">Use</button></div>';}).join('');"
 "function eh(s){return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/\"/g,'&quot;');}"
 "wifiNames=d.wifi_list||[];"
 "document.getElementById('wifi_list').innerHTML=wifiNames.map(function(s,i,a){return '<div>'+(i+1)+'. '+eh(s)+' <button class=sec '+(i==0?'disabled ':'')+'onclick=\"wifiMove('+i+',-1)\">&#8593;</button> <button class=sec '+(i==a.length-1?'disabled ':'')+'onclick=\"wifiMove('+i+',1)\">&#8595;</button> <button class=sec onclick=\"wifiDel('+i+')\">Remove</button></div>';}).join('');"
 "document.getElementById('btn_retry').disabled=!d.paired;"
 "var ev=await api('/api/events');if(ev)document.getElementById('evlog').textContent=ev.slice().reverse().map(function(e){return '['+e.ts+'] ['+e.tag+'] '+e.msg;}).join('\\n');}"
-"function pick(m,n,t){g_mac.value=m;g_name.value=n;g_addr.value=(t===undefined?0:t);}"
+"function pickScan(i){var x=scanItems[i]||{};g_mac.value=x.mac||'';g_name.value=x.name||'';g_addr.value=(x.addr_type===undefined?0:x.addr_type);}"
 "async function bleScan(){await api('/api/ble/scan',{});}"
 "async function blePair(){await api('/api/ble/pair',{mac:g_mac.value,name:g_name.value,password:g_pwd.value,addr_type:parseInt(g_addr.value)||0});refresh();}"
 "async function bleRetry(){var p=g_retry_pwd.value;await api('/api/ble/password',p===''?{}:{password:p});g_retry_pwd.value='';refresh();}"
@@ -924,25 +940,25 @@ esp_err_t web_portal_start(void)
     if (err != ESP_OK) return err;
 
     const httpd_uri_t uris[] = {
-        { "/", HTTP_GET, handle_index, NULL },
-        { "/api/status", HTTP_GET, handle_status, NULL },
-        { "/api/events", HTTP_GET, handle_events, NULL },
-        { "/api/can_debug", HTTP_GET, handle_can_debug, NULL },
-        { "/api/wifi/add", HTTP_POST, handle_wifi_add, NULL },
-        { "/api/wifi/del", HTTP_POST, handle_wifi_del, NULL },
-        { "/api/wifi/move", HTTP_POST, handle_wifi_move, NULL },
-        { "/api/wifi/reconnect", HTTP_POST, handle_wifi_reconnect, NULL },
-        { "/api/ble/password", HTTP_POST, handle_ble_password, NULL },
-        { "/api/ble/scan", HTTP_POST, handle_ble_scan, NULL },
-        { "/api/ble/pair", HTTP_POST, handle_ble_pair, NULL },
-        { "/api/gen/stop", HTTP_POST, handle_gen_stop, NULL },
-        { "/api/eco", HTTP_POST, handle_eco, NULL },
-        { "/api/maint", HTTP_GET, handle_maint, NULL },
-        { "/api/maint/reset", HTTP_POST, handle_maint_reset, NULL },
-        { "/api/oil/reset", HTTP_POST, handle_oil_reset, NULL },
-        { "/api/storage", HTTP_POST, handle_storage_cfg, NULL },
-        { "/api/ota", HTTP_POST, handle_ota, NULL },
-        { "/api/admin/pass", HTTP_POST, handle_admin_pass, NULL },
+        { "/", HTTP_GET, handle_index, NULL, false, false, NULL },
+        { "/api/status", HTTP_GET, handle_status, NULL, false, false, NULL },
+        { "/api/events", HTTP_GET, handle_events, NULL, false, false, NULL },
+        { "/api/can_debug", HTTP_GET, handle_can_debug, NULL, false, false, NULL },
+        { "/api/wifi/add", HTTP_POST, handle_wifi_add, NULL, false, false, NULL },
+        { "/api/wifi/del", HTTP_POST, handle_wifi_del, NULL, false, false, NULL },
+        { "/api/wifi/move", HTTP_POST, handle_wifi_move, NULL, false, false, NULL },
+        { "/api/wifi/reconnect", HTTP_POST, handle_wifi_reconnect, NULL, false, false, NULL },
+        { "/api/ble/password", HTTP_POST, handle_ble_password, NULL, false, false, NULL },
+        { "/api/ble/scan", HTTP_POST, handle_ble_scan, NULL, false, false, NULL },
+        { "/api/ble/pair", HTTP_POST, handle_ble_pair, NULL, false, false, NULL },
+        { "/api/gen/stop", HTTP_POST, handle_gen_stop, NULL, false, false, NULL },
+        { "/api/eco", HTTP_POST, handle_eco, NULL, false, false, NULL },
+        { "/api/maint", HTTP_GET, handle_maint, NULL, false, false, NULL },
+        { "/api/maint/reset", HTTP_POST, handle_maint_reset, NULL, false, false, NULL },
+        { "/api/oil/reset", HTTP_POST, handle_oil_reset, NULL, false, false, NULL },
+        { "/api/storage", HTTP_POST, handle_storage_cfg, NULL, false, false, NULL },
+        { "/api/ota", HTTP_POST, handle_ota, NULL, false, false, NULL },
+        { "/api/admin/pass", HTTP_POST, handle_admin_pass, NULL, false, false, NULL },
     };
     for (size_t i = 0; i < sizeof(uris) / sizeof(uris[0]); i++) {
         httpd_register_uri_handler(srv, &uris[i]);
