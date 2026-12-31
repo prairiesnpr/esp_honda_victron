@@ -142,7 +142,10 @@ uint16_t tud_network_xmit_cb(uint8_t *dst, void *ref, uint16_t arg)
 static esp_err_t usb_transmit(void *h, void *buffer, size_t len)
 {
     (void)h;
-    if (!s_link_up || !tud_ready()) return ESP_ERR_INVALID_STATE;
+    /* Gate only on the bus: this TinyUSB never calls tud_network_init_cb in ECM
+     * mode, and its can_xmit flag already blocks until the host opens the data
+     * interface. */
+    if (!tud_ready()) return ESP_ERR_INVALID_STATE;
     if (len > CFG_TUD_NET_MTU) return ESP_ERR_INVALID_SIZE;
     if (xSemaphoreTake(s_tx_lock, pdMS_TO_TICKS(100)) != pdTRUE) return ESP_ERR_TIMEOUT;
     esp_err_t ret = ESP_OK;
@@ -170,6 +173,7 @@ static void usb_nic_monitor_task(void *arg)
     (void)arg;
     bool logged_up = false;
     for (;;) {
+        if (tud_mounted()) s_link_up = true;
         if (s_link_up && !logged_up) {
             logged_up = true;
             event_log_add("USB", "USB NIC link up (CDC-ECM), bridge at %s", USB_NIC_IP);
