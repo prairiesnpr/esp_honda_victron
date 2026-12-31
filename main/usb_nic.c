@@ -14,6 +14,7 @@
 #include "event_log.h"
 
 #include <string.h>
+#include <stdlib.h>
 #include <stdio.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -111,11 +112,25 @@ void tud_network_init_cb(void)
 bool tud_network_recv_cb(const uint8_t *src, uint16_t size)
 {
     if (s_netif && size > 0) {
-        /* esp_netif_receive copies the frame into the stack. */
-        esp_netif_receive(s_netif, (void *)src, size, NULL);
+        /* esp_netif_receive does not copy: lwIP keeps a reference to the buffer and
+         * frees it later through driver_free_rx_buffer. TinyUSB reuses src as soon as
+         * we renew, so hand the stack its own copy. */
+        void *buf = malloc(size);
+        if (buf) {
+            memcpy(buf, src, size);
+            if (esp_netif_receive(s_netif, buf, size, NULL) != ESP_OK) {
+                free(buf);
+            }
+        }
     }
     tud_network_recv_renew();
     return true;
+}
+
+static void usb_free_rx_buffer(void *h, void *buffer)
+{
+    (void)h;
+    free(buffer);
 }
 
 uint16_t tud_network_xmit_cb(uint8_t *dst, void *ref, uint16_t arg)
@@ -145,6 +160,7 @@ static esp_err_t usb_driver_post_attach(esp_netif_t *netif, esp_netif_iodriver_h
     esp_netif_driver_ifconfig_t ifcfg = {
         .handle = h,
         .transmit = usb_transmit,
+        .driver_free_rx_buffer = usb_free_rx_buffer,
     };
     return esp_netif_set_driver_config(netif, &ifcfg);
 }
