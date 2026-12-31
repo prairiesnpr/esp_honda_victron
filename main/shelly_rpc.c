@@ -18,6 +18,7 @@
 #include "cJSON.h"
 #include "mdns.h"
 #include "sdkconfig.h"
+#include "lwip/sockets.h"
 
 #include "bridge_state.h"
 #include "event_log.h"
@@ -377,8 +378,38 @@ static void handle_switch_set(int id, bool on)
     notify_switch(1, eco);
 }
 
-/* Returns a response object, or NULL for notifications (no id). */
-static cJSON *rpc_dispatch(cJSON *req)
+static bool method_changes_state(const char *method)
+{
+    return !strcasecmp(method, "Switch.Set") || !strcasecmp(method, "Switch.SetConfig");
+}
+
+#if CONFIG_BRIDGE_NET_USB_NIC
+/* USB NIC builds: only the Cerbo on the USB subnet (172.25.25.0/24) may control. */
+static bool client_on_usb_subnet(httpd_req_t *http)
+{
+    struct sockaddr_storage ss;
+    socklen_t sl = sizeof(ss);
+    int fd = httpd_req_to_sockfd(http);
+    if (fd < 0 || getpeername(fd, (struct sockaddr *)&ss, &sl) != 0) return false;
+    uint32_t ip = 0; /* host order */
+    if (ss.ss_family == AF_INET) {
+        ip = ntohl(((struct sockaddr_in *)&ss)->sin_addr.s_addr);
+    } else if (ss.ss_family == AF_INET6) {
+        /* httpd listens on a dual-stack IPv6 socket: IPv4 peers are v4-mapped. */
+        const uint8_t *a = ((struct sockaddr_in6 *)&ss)->sin6_addr.s6_addr;
+        static const uint8_t mapped[12] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff };
+        if (memcmp(a, mapped, sizeof(mapped)) != 0) return false;
+        ip = ((uint32_t)a[12] << 24) | ((uint32_t)a[13] << 16) | ((uint32_t)a[14] << 8) | a[15];
+    } else {
+        return false;
+    }
+    return (ip & 0xFFFFFF00u) == ((172u << 24) | (25u << 16) | (25u << 8));
+}
+#endif
+
+/* Returns a response object, or NULL for notifications (no id).
+ * http: the HTTP request (peer address); get_form: Shelly HTTP GET /rpc/<Method> form. */
+static cJSON *rpc_dispatch(cJSON *req, httpd_req_t *http, bool get_form)
 {
     cJSON *id = cJSON_GetObjectItem(req, "id");
     cJSON *m = cJSON_GetObjectItem(req, "method");
@@ -386,6 +417,19 @@ static cJSON *rpc_dispatch(cJSON *req)
     if (!cJSON_IsString(m)) return rpc_error(id, RPC_ERR_BAD_REQ, "Missing method");
     const char *method = m->valuestring;
     if (!id) return NULL; /* notification */
+    (void)http;
+
+    if (method_changes_state(method)) {
+        if (get_form) {
+            return rpc_error(id, RPC_ERR_BAD_REQ, "Use POST or WebSocket for control");
+        }
+#if CONFIG_BRIDGE_NET_USB_NIC
+        if (!client_on_usb_subnet(http)) {
+            event_log_add("SHELLY", "Rejected %s from outside the USB subnet", method);
+            return rpc_error(id, RPC_ERR_BAD_REQ, "Control only allowed from the USB link");
+        }
+#endif
+    }
 
     if (!strcasecmp(method, "Shelly.GetDeviceInfo")) return rpc_result(id, device_info_json(false));
     if (!strcasecmp(method, "Shelly.GetStatus")) return rpc_result(id, full_status_json());
@@ -444,13 +488,13 @@ static cJSON *rpc_dispatch(cJSON *req)
     return rpc_error(id, RPC_ERR_NOT_FOUND, "No handler for method");
 }
 
-static char *rpc_handle_text(const char *txt)
+static char *rpc_handle_text(httpd_req_t *http, const char *txt)
 {
     cJSON *req = cJSON_Parse(txt);
     cJSON *resp;
     if (!req) resp = rpc_error(NULL, RPC_ERR_BAD_REQ, "Invalid JSON");
     else {
-        resp = rpc_dispatch(req);
+        resp = rpc_dispatch(req, http, false);
     }
     char *out = resp ? cJSON_PrintUnformatted(resp) : NULL;
     if (resp) cJSON_Delete(resp);
@@ -492,7 +536,7 @@ static esp_err_t handle_rpc_post(httpd_req_t *req)
         got += r;
     }
     buf[len] = '\0';
-    char *out = rpc_handle_text(buf);
+    char *out = rpc_handle_text(req, buf);
     free(buf);
     return send_json_str(req, out);
 }
@@ -528,7 +572,7 @@ static esp_err_t handle_rpc_get(httpd_req_t *req)
             cJSON_AddNumberToObject(params, "offset", atoi(v));
         }
     }
-    cJSON *resp = rpc_dispatch(frame);
+    cJSON *resp = rpc_dispatch(frame, req, true);
     cJSON_Delete(frame);
     /* HTTP GET form returns the bare result (or error object), like a Shelly. */
     cJSON *body = NULL;
@@ -610,7 +654,7 @@ static esp_err_t handle_ws(httpd_req_t *req)
     if (f.type != HTTPD_WS_TYPE_TEXT) { free(buf); return ESP_OK; }
 
     ws_track(fd);
-    char *out = rpc_handle_text((const char *)buf);
+    char *out = rpc_handle_text(req, (const char *)buf);
     free(buf);
     if (out) {
         httpd_ws_frame_t r = { .final = true, .type = HTTPD_WS_TYPE_TEXT, .payload = (uint8_t *)out, .len = strlen(out) };
