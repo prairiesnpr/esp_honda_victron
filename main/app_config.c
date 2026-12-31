@@ -228,8 +228,6 @@ esp_err_t app_config_set_generator(const uint8_t mac[6], uint8_t addr_type,
     s_cfg.gen.addr_type = addr_type;
     strlcpy(s_cfg.gen.name, name ? name : "EU3200i", sizeof(s_cfg.gen.name));
     strlcpy(s_cfg.gen.password, (password && password[0]) ? password : "00000000", sizeof(s_cfg.gen.password));
-    s_cfg.gen.auth_failures = 0;
-    s_cfg.gen.auth_locked = false;
     esp_err_t err = save_locked();
     xSemaphoreGive(s_lock);
     return err;
@@ -245,8 +243,6 @@ esp_err_t app_config_update_gen_password(const char *password)
     if (password) {
         strlcpy(s_cfg.gen.password, password[0] ? password : "00000000", sizeof(s_cfg.gen.password));
     }
-    s_cfg.gen.auth_failures = 0;
-    s_cfg.gen.auth_locked = false;
     esp_err_t err = save_locked();
     xSemaphoreGive(s_lock);
     return err;
@@ -259,28 +255,6 @@ esp_err_t app_config_clear_generator(void)
     strlcpy(s_cfg.gen.password, "00000000", sizeof(s_cfg.gen.password));
     s_cfg.gen.last_fuel_pct = 255;
     esp_err_t err = save_locked();
-    xSemaphoreGive(s_lock);
-    return err;
-}
-
-esp_err_t app_config_record_auth_failure(bool *now_locked)
-{
-    xSemaphoreTake(s_lock, portMAX_DELAY);
-    s_cfg.gen.auth_failures++;
-    if (s_cfg.gen.auth_failures >= APP_MAX_AUTH_FAILS) s_cfg.gen.auth_locked = true;
-    if (now_locked) *now_locked = s_cfg.gen.auth_locked;
-    esp_err_t err = save_locked();
-    xSemaphoreGive(s_lock);
-    return err;
-}
-
-esp_err_t app_config_reset_auth_lock(void)
-{
-    xSemaphoreTake(s_lock, portMAX_DELAY);
-    bool changed = (s_cfg.gen.auth_failures != 0 || s_cfg.gen.auth_locked);
-    s_cfg.gen.auth_failures = 0;
-    s_cfg.gen.auth_locked = false;
-    esp_err_t err = changed ? save_locked() : ESP_OK;
     xSemaphoreGive(s_lock);
     return err;
 }

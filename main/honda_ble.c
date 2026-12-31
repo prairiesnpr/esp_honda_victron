@@ -631,7 +631,7 @@ static int gap_event_cb(struct ble_gap_event *ev, void *arg)
             }
         }
 
-        if (cfg.gen.configured && !cfg.gen.auth_locked && !snap.ui_scan_active &&
+        if (cfg.gen.configured && !snap.ui_scan_active &&
             memcmp(ev->disc.addr.val, cfg.gen.mac, 6) == 0) {
             bridge_state_lock();
             bridge_state_ptr()->last_honda_seen_ms = esp_timer_get_time() / 1000;
@@ -894,6 +894,10 @@ static bool connect_and_run_session(const gen_cfg_t *gcfg)
     s_ble.bt_svc_start = s_ble.bt_svc_end = 0;
     s_dbg.conn_rx = 0;
     s_ble.last_req_write_ms = 0;
+    /* Drop stop/Eco requests made before this connection attempt; requests that
+     * arrive while connecting/pairing/subscribing are kept and run once streaming. */
+    s_ble.stop_requested = false;
+    s_ble.eco_requested = -1;
 
     set_ble_status(BLE_ST_CONNECTING, "Connecting to Honda BLE...");
     xSemaphoreTake(s_ble.op_sem, 0);
@@ -976,7 +980,6 @@ static bool connect_and_run_session(const gen_cfg_t *gcfg)
         event_log_add("BLE", "Serial read skipped (rstat=0x%x); continuing", rstat);
     }
 
-    app_config_reset_auth_lock();
     bridge_state_lock();
     bridge_state_t *bs = bridge_state_ptr();
     bs->honda_connected = true;
@@ -992,9 +995,6 @@ static bool connect_and_run_session(const gen_cfg_t *gcfg)
     set_ble_status(BLE_ST_STREAMING, "Streaming live CAN data");
     event_log_add("BLE", "Connected to Honda (%s)", bs->serial[0] ? bs->serial : gcfg->name);
 
-    /* Never act on stale stop flags from before connect */
-    s_ble.stop_requested = false;
-    s_ble.eco_requested = -1;
 
     while (s_ble.connected && !s_ble.reconnect_requested && !s_ble.ui_scan_requested) {
         ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(500));
@@ -1042,11 +1042,6 @@ static void ble_worker_task(void *arg)
 
         if (!cfg.gen.configured) {
             set_ble_status(BLE_ST_IDLE, "No generator paired yet");
-            ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(5000));
-            continue;
-        }
-        if (cfg.gen.auth_locked) {
-            set_ble_status(BLE_ST_AUTH_LOCKED, "Paused after 2 bad codes (update in Web UI)");
             ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(5000));
             continue;
         }
@@ -1151,7 +1146,7 @@ bool honda_ble_quick_probe_for_configured(uint32_t timeout_ms)
 {
     app_config_t cfg;
     app_config_get(&cfg);
-    if (!cfg.gen.configured || cfg.gen.auth_locked) return false;
+    if (!cfg.gen.configured) return false;
 
     dbg_init();
     ensure_nimble_init();
