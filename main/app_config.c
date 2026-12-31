@@ -3,6 +3,7 @@
 #include "nvs_flash.h"
 #include "nvs.h"
 #include "esp_log.h"
+#include "sdkconfig.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 
@@ -22,8 +23,14 @@ static void set_defaults(app_config_t *c)
     c->oil.interval_hours = 100;
     c->oil.last_change_hours = 0;
     /* Trigger storage deep sleep on no Honda seen for 2 hours (120 min), regardless of WiFi;
-       periodic wake every 5 min for a quick BLE-only scan */
+       periodic wake every 5 min for a quick BLE-only scan.
+       Off by default on USB NIC builds: deep sleep drops the USB link, so the genset
+       disappears from the GX, and the bridge already runs on GX USB power. */
+#if CONFIG_BRIDGE_NET_USB_NIC
+    c->storage.enabled = false;
+#else
     c->storage.enabled = true;
+#endif
     c->storage.idle_min = 120;
     c->storage.wake_min = 5;
     c->storage.max_wake_min = 5;

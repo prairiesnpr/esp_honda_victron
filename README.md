@@ -102,7 +102,7 @@ Both integrations are built into stock Venus OS; nothing needs to be installed o
 
 ## Storage mode and power
 
-Storage mode is enabled by default. After 2 hours without seeing the paired generator, the bridge turns WiFi off and enters deep sleep, waking every 5 minutes for a quick BLE scan. When the generator turns on, the bridge wakes and reconnects automatically.
+Storage mode is enabled by default on WiFi builds and off by default on USB NIC builds, because deep sleep drops the USB link and the genset disappears from the GX until the bridge wakes. When enabled, after 2 hours without seeing the paired generator, the bridge turns WiFi off and enters deep sleep, waking every 5 minutes for a quick BLE scan. When the generator turns on, the bridge wakes and reconnects automatically.
 
 While asleep the bridge is offline on the GX until the generator runs again. You can disable storage mode or adjust the timers under **Settings**.
 
