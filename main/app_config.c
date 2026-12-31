@@ -252,7 +252,6 @@ esp_err_t app_config_clear_generator(void)
 {
     xSemaphoreTake(s_lock, portMAX_DELAY);
     memset(&s_cfg.gen, 0, sizeof(s_cfg.gen));
-    strlcpy(s_cfg.gen.password, "00000000", sizeof(s_cfg.gen.password));
     s_cfg.gen.last_fuel_pct = 255;
     esp_err_t err = save_locked();
     xSemaphoreGive(s_lock);

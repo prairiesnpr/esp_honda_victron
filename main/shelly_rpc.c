@@ -688,8 +688,11 @@ static void mdns_sync_sta(void)
     if (!sta) return;
     esp_err_t e = mdns_netif_action(sta, up ? MDNS_EVENT_ENABLE_IP4 : MDNS_EVENT_DISABLE_IP4);
     if (e == ESP_OK) s_mdns_sta_up = up;
-    if (!s_mdns_logged || e != ESP_OK) {
+    static int64_t last_log_ms = 0;
+    int64_t now_log_ms = esp_timer_get_time() / 1000;
+    if (!s_mdns_logged || (e != ESP_OK && now_log_ms - last_log_ms >= 60000)) {
         s_mdns_logged = true;
+        last_log_ms = now_log_ms;
         event_log_add("SHELLY", "mDNS %s on %s: %s", up ? "enable" : "disable", NET_NAME, esp_err_to_name(e));
     }
 }

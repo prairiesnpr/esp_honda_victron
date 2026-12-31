@@ -13,7 +13,9 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "sdkconfig.h"
-
+#include "host/ble_store.h"
+#include "nvs.h"
+#include "esp_system.h"
 #include "nimble/nimble_port.h"
 #include "nimble/nimble_port_freertos.h"
 #include "host/ble_hs.h"
@@ -120,6 +122,10 @@ static struct {
 #define REQ_RC_WRITE_NOT_PERMITTED 259
 
 static uint8_t s_own_addr_type;
+static volatile int s_diag_adv_rssi = 127;
+static volatile int64_t s_diag_attempt_ms;
+static volatile int64_t s_diag_connect_ms;
+static inline int64_t diag_ms(void) { return esp_timer_get_time() / 1000; }
 static TaskHandle_t s_worker_task = NULL;
 
 /* RX frame counters and ring buffers served by GET /api/can_debug. */
@@ -636,6 +642,7 @@ static int gap_event_cb(struct ble_gap_event *ev, void *arg)
             bridge_state_lock();
             bridge_state_ptr()->last_honda_seen_ms = esp_timer_get_time() / 1000;
             bridge_state_unlock();
+            s_diag_adv_rssi = ev->disc.rssi;
             s_ble.target_addr = ev->disc.addr;
             s_ble.target_seen = true;
             ble_gap_disc_cancel();
@@ -657,7 +664,10 @@ static int gap_event_cb(struct ble_gap_event *ev, void *arg)
 
     case BLE_GAP_EVENT_CONNECT:
         s_ble.connected = (ev->connect.status == 0);
-        if (s_ble.connected) s_ble.conn_handle = ev->connect.conn_handle;
+        if (s_ble.connected) {
+            s_ble.conn_handle = ev->connect.conn_handle;
+            s_diag_connect_ms = diag_ms();
+        }
         s_ble.op_status = ev->connect.status;
         xSemaphoreGive(s_ble.op_sem);
         return 0;
@@ -668,7 +678,10 @@ static int gap_event_cb(struct ble_gap_event *ev, void *arg)
         return 0;
 
     case BLE_GAP_EVENT_DISCONNECT:
-        event_log_add("BLE", "Honda disconnected (reason 0x%02x)", ev->disconnect.reason);
+        event_log_add("BLE", "Honda disconnected (reason 0x%02x) %d ms after connect, adv rssi=%d",
+                      ev->disconnect.reason,
+                      s_diag_connect_ms ? (int)(diag_ms() - s_diag_connect_ms) : -1,
+                      s_diag_adv_rssi);
         s_ble.connected = false;
         s_ble.stream_active = false;
         board_hw_set_led(false);
@@ -901,8 +914,14 @@ static bool connect_and_run_session(const gen_cfg_t *gcfg)
 
     set_ble_status(BLE_ST_CONNECTING, "Connecting to Honda BLE...");
     xSemaphoreTake(s_ble.op_sem, 0);
+    s_diag_attempt_ms = diag_ms();
+    s_diag_connect_ms = 0;
+    event_log_add("BLE", "Connect attempt: adv rssi=%d dBm addr_type=%d", s_diag_adv_rssi, s_ble.target_addr.type);
     int rc = ble_gap_connect(s_own_addr_type, &s_ble.target_addr, 15000, NULL, gap_event_cb, NULL);
-    if (rc != 0 || wait_op(16000) != 0 || !s_ble.connected) {
+    int conn_rc = rc != 0 ? rc : wait_op(16000);
+    if (conn_rc != 0 || !s_ble.connected) {
+        event_log_add("BLE", "Connect failed rc=%d after %d ms, adv rssi=%d", conn_rc,
+                      (int)(diag_ms() - s_diag_attempt_ms), s_diag_adv_rssi);
         set_ble_status(BLE_ST_IDLE, "Connect failed; waiting");
         return false;
     }
@@ -910,6 +929,16 @@ static bool connect_and_run_session(const gen_cfg_t *gcfg)
     set_ble_status(BLE_ST_PAIRING, "Pairing / securing link...");
     xSemaphoreTake(s_ble.op_sem, 0);
     int sec_rc = ble_gap_security_initiate(s_ble.conn_handle);
+    if (sec_rc == 0) {
+        int8_t crssi = 127;
+        int rrc = ble_gap_conn_rssi(s_ble.conn_handle, &crssi);
+        struct ble_gap_conn_desc cd;
+        int drc = ble_gap_conn_find(s_ble.conn_handle, &cd);
+        event_log_add("BLE", "Connected in %d ms; conn rssi=%d (rc=%d) itvl=%u timeout=%u",
+                      s_diag_connect_ms ? (int)(s_diag_connect_ms - s_diag_attempt_ms) : -1,
+                      rrc == 0 ? crssi : 127, rrc,
+                      drc == 0 ? cd.conn_itvl : 0, drc == 0 ? cd.supervision_timeout : 0);
+    }
     int enc_status = (sec_rc == 0) ? wait_op(8000) : sec_rc;
     {
         struct ble_gap_conn_desc desc;
@@ -1162,6 +1191,72 @@ bool honda_ble_quick_probe_for_configured(uint32_t timeout_ms)
     ble_gap_disc_cancel();
     s_ble.quick_probe_mode = false;
     return s_ble.target_seen;
+}
+
+int honda_ble_bond_count(void)
+{
+    int n = -1;
+    if (ble_store_util_count(BLE_STORE_OBJ_TYPE_PEER_SEC, &n) != 0) return -1;
+    return n;
+}
+
+int honda_ble_gen_bond_present(const uint8_t mac[6], bool *ltk_present)
+{
+    if (ltk_present) *ltk_present = false;
+    ble_addr_t peers[CONFIG_BT_NIMBLE_MAX_BONDS + 1];
+    int n = 0;
+    if (ble_store_util_bonded_peers(peers, &n, CONFIG_BT_NIMBLE_MAX_BONDS + 1) != 0) return -1;
+    for (int i = 0; i < n; i++) {
+        if (memcmp(peers[i].val, mac, 6) == 0) {
+            struct ble_store_key_sec k;
+            struct ble_store_value_sec v;
+            memset(&k, 0, sizeof(k));
+            k.peer_addr = peers[i];
+            if (ble_store_read_peer_sec(&k, &v) == 0 && ltk_present) *ltk_present = v.ltk_present;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void forget_restart_cb(void *arg)
+{
+    (void)arg;
+    esp_restart();
+}
+
+int honda_ble_forget(void)
+{
+    /* Stop the worker from reconnecting, then drop any current BLE procedure. */
+    esp_err_t err = app_config_clear_generator();
+    if (err != ESP_OK) return err;
+    s_ble.target_seen = false;
+    s_ble.reconnect_requested = false;
+    if (s_ble.synced) {
+        ble_gap_disc_cancel();
+        ble_gap_conn_cancel();
+        if (s_ble.connected) ble_gap_terminate(s_ble.conn_handle, BLE_ERR_REM_USER_CONN_TERM);
+    }
+    int rc = ble_store_clear();
+    if (rc != 0) return rc;
+
+    /* Also erase any persisted bond-store entries not loaded by the host. */
+    nvs_handle_t h;
+    err = nvs_open("nimble_bond", NVS_READWRITE, &h);
+    if (err != ESP_OK) return err;
+    err = nvs_erase_all(h);
+    if (err == ESP_OK) err = nvs_commit(h);
+    nvs_close(h);
+    if (err != ESP_OK) return err;
+
+    event_log_add("CFG", "Generator and BLE bonds forgotten; restarting bridge");
+    static esp_timer_handle_t timer;
+    const esp_timer_create_args_t args = { .callback = forget_restart_cb, .name = "forget" };
+    if (!timer) {
+        err = esp_timer_create(&args, &timer);
+        if (err != ESP_OK) return err;
+    }
+    return esp_timer_start_once(timer, 1000000);
 }
 
 esp_err_t honda_ble_start(void)

@@ -9,6 +9,7 @@
 #include "maint.h"
 #include <time.h>
 #include <strings.h>
+#include "lwip/sockets.h"
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -365,6 +366,16 @@ static esp_err_t handle_status(httpd_req_t *req)
     cJSON_AddStringToObject(root, "paired_name", cfg.gen.name);
     cJSON_AddBoolToObject(root, "paired", cfg.gen.configured);
     cJSON_AddNumberToObject(root, "paired_addr_type", cfg.gen.addr_type);
+    {
+        bool ltk = false;
+        int gb = cfg.gen.configured ? honda_ble_gen_bond_present(cfg.gen.mac, &ltk) : 0;
+        cJSON_AddNumberToObject(root, "bond_count", honda_ble_bond_count());
+        cJSON_AddNumberToObject(root, "gen_bond", gb);
+        cJSON_AddBoolToObject(root, "gen_bond_ltk", ltk);
+        size_t plen = strnlen(cfg.gen.password, sizeof(cfg.gen.password));
+        cJSON_AddNumberToObject(root, "gen_code_len", (double)plen);
+        cJSON_AddBoolToObject(root, "gen_code_default", strcmp(cfg.gen.password, "00000000") == 0);
+    }
 
     cJSON *scan = cJSON_AddArrayToObject(root, "scan_items");
     for (int i = 0; i < bs.scan_count; i++) {
@@ -630,6 +641,48 @@ static esp_err_t handle_ble_pair(httpd_req_t *req)
     return ESP_OK;
 }
 
+#if CONFIG_BRIDGE_NET_USB_NIC
+static bool forget_client_on_usb_subnet(httpd_req_t *req)
+{
+    struct sockaddr_storage ss;
+    socklen_t sl = sizeof(ss);
+    int fd = httpd_req_to_sockfd(req);
+    if (fd < 0 || getpeername(fd, (struct sockaddr *)&ss, &sl) != 0) return false;
+    uint32_t ip = 0;
+    if (ss.ss_family == AF_INET) {
+        ip = ntohl(((struct sockaddr_in *)&ss)->sin_addr.s_addr);
+    } else if (ss.ss_family == AF_INET6) {
+        const uint8_t *a = ((struct sockaddr_in6 *)&ss)->sin6_addr.s6_addr;
+        static const uint8_t mapped[12] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff };
+        if (memcmp(a, mapped, sizeof(mapped)) != 0) return false;
+        ip = ((uint32_t)a[12] << 24) | ((uint32_t)a[13] << 16) | ((uint32_t)a[14] << 8) | a[15];
+    } else {
+        return false;
+    }
+    return (ip & 0xFFFFFF00u) == ((172u << 24) | (25u << 16) | (25u << 8));
+}
+
+#endif
+
+static esp_err_t handle_gen_forget(httpd_req_t *req)
+{
+    if (!check_basic_auth(req)) return ESP_OK;
+#if CONFIG_BRIDGE_NET_USB_NIC
+    if (!forget_client_on_usb_subnet(req)) {
+        httpd_resp_send_err(req, HTTPD_403_FORBIDDEN, "Forbidden");
+        return ESP_OK;
+    }
+#endif
+    int rc = honda_ble_forget();
+    if (rc != 0) {
+        event_log_add("CFG", "Forget generator failed rc=%d", rc);
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Forget generator failed");
+        return ESP_OK;
+    }
+    httpd_resp_sendstr(req, "{\"ok\":true,\"rebooting\":true}");
+    return ESP_OK;
+}
+
 static esp_err_t handle_gen_stop(httpd_req_t *req)
 {
     if (!check_basic_auth(req)) return ESP_OK;
@@ -827,7 +880,8 @@ static const char INDEX_HTML[] =
 "<input id=g_pwd placeholder='8-char BT code (00000000)'><input id=g_addr type=hidden value=0>"
 "<button onclick='blePair()'>Save &amp; Pair</button>"
 "<div style='margin-top:6px'><input id=g_retry_pwd placeholder='New BT code (blank = keep current)'>"
-"<button class=sec id=btn_retry onclick='bleRetry()'>Update Code &amp; Retry</button></div></div>"
+"<button class=sec id=btn_retry onclick='bleRetry()'>Update Code &amp; Retry</button></div>"
+"<div style='margin-top:6px'><button class=sec onclick='bleForget()'>Forget generator</button><span id=forget_msg></span></div></div>"
 "<div class=card><h2>WiFi Priority List</h2><div id=wifi_list></div>"
 "<input id=w_ssid placeholder='SSID'><input id=w_pass type=password placeholder='Password'>"
 "<button onclick='wifiAdd()'>Add / Update</button> "
@@ -884,6 +938,7 @@ static const char INDEX_HTML[] =
 "function pickScan(i){var x=scanItems[i]||{};g_mac.value=x.mac||'';g_name.value=x.name||'';g_addr.value=(x.addr_type===undefined?0:x.addr_type);}"
 "async function bleScan(){await api('/api/ble/scan',{});}"
 "async function blePair(){await api('/api/ble/pair',{mac:g_mac.value,name:g_name.value,password:g_pwd.value,addr_type:parseInt(g_addr.value)||0});refresh();}"
+"async function bleForget(){if(!confirm('Forget the generator, its Bluetooth code and all BLE bonds? The bridge will restart.'))return;var r=await api('/api/gen/forget',{});if(r&&r.ok){g_mac.value='';g_name.value='';g_pwd.value='';g_retry_pwd.value='';g_addr.value=0;document.getElementById('forget_msg').textContent='Forgotten. Bridge restarting...';setTimeout(function(){location.reload();},8000);}}"
 "async function bleRetry(){var p=g_retry_pwd.value;await api('/api/ble/password',p===''?{}:{password:p});g_retry_pwd.value='';refresh();}"
 "async function wifiAdd(){await api('/api/wifi/add',{ssid:w_ssid.value,password:w_pass.value});w_pass.value='';refresh();}"
 "async function wifiDel(i){await api('/api/wifi/del',{ssid:wifiNames[i]});refresh();}"
@@ -928,7 +983,7 @@ static esp_err_t handle_index(httpd_req_t *req)
 esp_err_t web_portal_start(void)
 {
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
-    cfg.max_uri_handlers = 24;
+    cfg.max_uri_handlers = 32;
     cfg.uri_match_fn = httpd_uri_match_wildcard;
     cfg.lru_purge_enable = true;
     cfg.max_open_sockets = 9;
@@ -951,6 +1006,7 @@ esp_err_t web_portal_start(void)
         { "/api/ble/password", HTTP_POST, handle_ble_password, NULL, false, false, NULL },
         { "/api/ble/scan", HTTP_POST, handle_ble_scan, NULL, false, false, NULL },
         { "/api/ble/pair", HTTP_POST, handle_ble_pair, NULL, false, false, NULL },
+        { "/api/gen/forget", HTTP_POST, handle_gen_forget, NULL, false, false, NULL },
         { "/api/gen/stop", HTTP_POST, handle_gen_stop, NULL, false, false, NULL },
         { "/api/eco", HTTP_POST, handle_eco, NULL, false, false, NULL },
         { "/api/maint", HTTP_GET, handle_maint, NULL, false, false, NULL },
