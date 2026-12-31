@@ -661,6 +661,14 @@ static void shelly_ip_event_handler(void *arg, esp_event_base_t base, int32_t id
     }
 }
 
+#if CONFIG_BRIDGE_NET_USB_NIC
+static void shelly_lease_event_handler(void *arg, esp_event_base_t base, int32_t id, void *data)
+{
+    (void)arg; (void)base; (void)id; (void)data;
+    s_mdns_reannounce = true;
+}
+#endif
+
 /* Re-announce _shelly._tcp after a WiFi reconnect so dbus-shelly rediscovers us
  * even if it gave up while we were offline. */
 static void mdns_reannounce_if_pending(void)
@@ -735,6 +743,12 @@ esp_err_t shelly_rpc_init(void)
     if (!s_mtx) return ESP_ERR_NO_MEM;
     shelly_identity_init();
     esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, &shelly_ip_event_handler, NULL);
+#if CONFIG_BRIDGE_NET_USB_NIC
+    /* On the USB NIC the boot-time announce goes out before the GX has opened the
+     * link, so re-announce whenever our DHCP server leases the GX an address
+     * (boot, replug, GX reboot). */
+    esp_event_handler_register(IP_EVENT, IP_EVENT_AP_STAIPASSIGNED, &shelly_lease_event_handler, NULL);
+#endif
     mdns_start();
 #if CONFIG_BRIDGE_NET_USB_NIC
     if (s_mdns_ok) {
