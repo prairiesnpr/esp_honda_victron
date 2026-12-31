@@ -148,11 +148,22 @@ static esp_err_t usb_transmit(void *h, void *buffer, size_t len)
     if (!tud_ready()) return ESP_ERR_INVALID_STATE;
     if (len > CFG_TUD_NET_MTU) return ESP_ERR_INVALID_SIZE;
     if (xSemaphoreTake(s_tx_lock, pdMS_TO_TICKS(100)) != pdTRUE) return ESP_ERR_TIMEOUT;
-    esp_err_t ret = ESP_OK;
-    if (tud_network_can_xmit(len)) {
-        tud_network_xmit(buffer, (uint16_t)len);
-    } else {
-        ret = ESP_FAIL;
+    esp_err_t ret = ESP_FAIL;
+    /* The previous frame (or its ZLP) may still be in flight; wait briefly
+     * instead of dropping this one (DHCP offers, mDNS) right away. */
+    TickType_t start = xTaskGetTickCount();
+    for (;;) {
+        if (!tud_ready()) {
+            ret = ESP_ERR_INVALID_STATE;
+            break;
+        }
+        if (tud_network_can_xmit(len)) {
+            tud_network_xmit(buffer, (uint16_t)len);
+            ret = ESP_OK;
+            break;
+        }
+        if ((xTaskGetTickCount() - start) >= pdMS_TO_TICKS(20)) break;
+        vTaskDelay(1); /* one tick (10 ms at 100 Hz) */
     }
     xSemaphoreGive(s_tx_lock);
     return ret;
@@ -171,17 +182,18 @@ static esp_err_t usb_driver_post_attach(esp_netif_t *netif, esp_netif_iodriver_h
 static void usb_nic_monitor_task(void *arg)
 {
     (void)arg;
-    bool logged_up = false;
+    bool was_ready = false;
     for (;;) {
-        if (tud_mounted()) s_link_up = true;
-        if (s_link_up && !logged_up) {
-            logged_up = true;
+        /* tud_ready() = configured by the host and not suspended. A replug or
+         * host reboot shows up as a bus reset (not configured), so track its edges. */
+        bool ready = tud_ready();
+        s_link_up = ready;
+        if (ready && !was_ready) {
             event_log_add("USB", "USB NIC link up (CDC-ECM), bridge at %s", USB_NIC_IP);
-        } else if (!tud_ready() && logged_up && !tud_connected()) {
-            logged_up = false;
-            s_link_up = false;
+        } else if (!ready && was_ready) {
             event_log_add("USB", "USB NIC disconnected");
         }
+        was_ready = ready;
         storage_sleep_check(false);
         vTaskDelay(pdMS_TO_TICKS(2000));
     }
