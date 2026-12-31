@@ -25,8 +25,6 @@ void app_main(void)
         ESP_ERROR_CHECK(nvs_flash_init());
     }
 
-    esp_ota_mark_app_valid_cancel_rollback();
-
     board_hw_init();
     event_log_init();
     ESP_ERROR_CHECK(app_config_init());
@@ -64,4 +62,8 @@ void app_main(void)
     ESP_ERROR_CHECK(web_portal_start());
     ESP_ERROR_CHECK(modbus_dse_start());
     ESP_ERROR_CHECK(honda_ble_start());
+
+    /* Confirm this image only after every subsystem started, so a bad OTA that
+     * crashes or fails during startup is rolled back by the bootloader. */
+    esp_ota_mark_app_valid_cancel_rollback();
 }

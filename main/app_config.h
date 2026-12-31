@@ -73,8 +73,6 @@ esp_err_t app_config_update_gen_password(const char *password);
 esp_err_t app_config_set_generator(const uint8_t mac[6], uint8_t addr_type,
                                    const char *name, const char *password);
 esp_err_t app_config_clear_generator(void);
-esp_err_t app_config_record_auth_failure(bool *now_locked);
-esp_err_t app_config_reset_auth_lock(void);
 esp_err_t app_config_update_cached_metrics(uint32_t runtime_hours, uint8_t fuel_pct);
 esp_err_t app_config_reset_oil(uint32_t current_hours, uint16_t interval_hours);
 esp_err_t app_config_set_storage(bool enabled, uint16_t idle_min, uint16_t wake_min, uint16_t max_wake_min);

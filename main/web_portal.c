@@ -9,6 +9,7 @@
 #include "maint.h"
 #include <time.h>
 #include <strings.h>
+#include "lwip/sockets.h"
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -19,6 +20,9 @@
 #include "esp_log.h"
 #include "mbedtls/base64.h"
 #include "cJSON.h"
+#include "esp_app_desc.h"
+#include "esp_chip_info.h"
+#include "sdkconfig.h"
 
 static const char *TAG = "web_portal";
 
@@ -281,7 +285,6 @@ static esp_err_t handle_status(httpd_req_t *req)
     cJSON_AddBoolToObject(root, "honda_connected", bs.honda_connected);
     cJSON_AddStringToObject(root, "ble_state", ble_state_str(bs.ble_state));
     cJSON_AddStringToObject(root, "ble_detail", bs.ble_detail);
-    cJSON_AddBoolToObject(root, "auth_locked", cfg.gen.auth_locked);
     cJSON_AddBoolToObject(root, "engine_running", bs.engine_running);
     cJSON_AddBoolToObject(root, "eco_mode", bs.eco_mode);
     cJSON *eco = cJSON_AddObjectToObject(root, "eco");
@@ -312,6 +315,29 @@ static esp_err_t handle_status(httpd_req_t *req)
     cJSON_AddStringToObject(root, "wifi_ssid", bs.wifi_ssid);
     cJSON_AddStringToObject(root, "wifi_ip", bs.ip_str);
     cJSON_AddNumberToObject(root, "wifi_rssi", bs.wifi_rssi);
+    cJSON *fw = cJSON_AddObjectToObject(root, "firmware");
+    const esp_app_desc_t *ad = esp_app_get_description();
+    cJSON_AddStringToObject(fw, "version", ad ? ad->version : "");
+    cJSON_AddStringToObject(fw, "project", ad ? ad->project_name : "");
+    char built[40] = "";
+    if (ad) snprintf(built, sizeof(built), "%s %s", ad->date, ad->time);
+    cJSON_AddStringToObject(fw, "built", built);
+    cJSON_AddStringToObject(fw, "idf", ad ? ad->idf_ver : "");
+    const esp_partition_t *run = esp_ota_get_running_partition();
+    cJSON_AddStringToObject(fw, "partition", run ? run->label : "");
+#if CONFIG_IDF_TARGET_ESP32S3
+    cJSON_AddStringToObject(fw, "chip", "ESP32-S3");
+#elif CONFIG_IDF_TARGET_ESP32C6
+    cJSON_AddStringToObject(fw, "chip", "ESP32-C6");
+#else
+    cJSON_AddStringToObject(fw, "chip", CONFIG_IDF_TARGET);
+#endif
+#if CONFIG_BRIDGE_NET_USB_NIC
+    cJSON_AddStringToObject(fw, "transport", "USB NIC");
+#else
+    cJSON_AddStringToObject(fw, "transport", "WiFi");
+#endif
+
     cJSON_AddNumberToObject(root, "modbus_clients", bs.modbus_clients);
     cJSON_AddNumberToObject(root, "modbus_requests", (double)bs.modbus_requests);
     cJSON_AddStringToObject(root, "last_gx_cmd", bs.last_gx_cmd);
@@ -340,6 +366,16 @@ static esp_err_t handle_status(httpd_req_t *req)
     cJSON_AddStringToObject(root, "paired_name", cfg.gen.name);
     cJSON_AddBoolToObject(root, "paired", cfg.gen.configured);
     cJSON_AddNumberToObject(root, "paired_addr_type", cfg.gen.addr_type);
+    {
+        bool ltk = false;
+        int gb = cfg.gen.configured ? honda_ble_gen_bond_present(cfg.gen.mac, &ltk) : 0;
+        cJSON_AddNumberToObject(root, "bond_count", honda_ble_bond_count());
+        cJSON_AddNumberToObject(root, "gen_bond", gb);
+        cJSON_AddBoolToObject(root, "gen_bond_ltk", ltk);
+        size_t plen = strnlen(cfg.gen.password, sizeof(cfg.gen.password));
+        cJSON_AddNumberToObject(root, "gen_code_len", (double)plen);
+        cJSON_AddBoolToObject(root, "gen_code_default", strcmp(cfg.gen.password, "00000000") == 0);
+    }
 
     cJSON *scan = cJSON_AddArrayToObject(root, "scan_items");
     for (int i = 0; i < bs.scan_count; i++) {
@@ -605,6 +641,48 @@ static esp_err_t handle_ble_pair(httpd_req_t *req)
     return ESP_OK;
 }
 
+#if CONFIG_BRIDGE_NET_USB_NIC
+static bool forget_client_on_usb_subnet(httpd_req_t *req)
+{
+    struct sockaddr_storage ss;
+    socklen_t sl = sizeof(ss);
+    int fd = httpd_req_to_sockfd(req);
+    if (fd < 0 || getpeername(fd, (struct sockaddr *)&ss, &sl) != 0) return false;
+    uint32_t ip = 0;
+    if (ss.ss_family == AF_INET) {
+        ip = ntohl(((struct sockaddr_in *)&ss)->sin_addr.s_addr);
+    } else if (ss.ss_family == AF_INET6) {
+        const uint8_t *a = ((struct sockaddr_in6 *)&ss)->sin6_addr.s6_addr;
+        static const uint8_t mapped[12] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff };
+        if (memcmp(a, mapped, sizeof(mapped)) != 0) return false;
+        ip = ((uint32_t)a[12] << 24) | ((uint32_t)a[13] << 16) | ((uint32_t)a[14] << 8) | a[15];
+    } else {
+        return false;
+    }
+    return (ip & 0xFFFFFF00u) == ((172u << 24) | (25u << 16) | (25u << 8));
+}
+
+#endif
+
+static esp_err_t handle_gen_forget(httpd_req_t *req)
+{
+    if (!check_basic_auth(req)) return ESP_OK;
+#if CONFIG_BRIDGE_NET_USB_NIC
+    if (!forget_client_on_usb_subnet(req)) {
+        httpd_resp_send_err(req, HTTPD_403_FORBIDDEN, "Forbidden");
+        return ESP_OK;
+    }
+#endif
+    int rc = honda_ble_forget();
+    if (rc != 0) {
+        event_log_add("CFG", "Forget generator failed rc=%d", rc);
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Forget generator failed");
+        return ESP_OK;
+    }
+    httpd_resp_sendstr(req, "{\"ok\":true,\"rebooting\":true}");
+    return ESP_OK;
+}
+
 static esp_err_t handle_gen_stop(httpd_req_t *req)
 {
     if (!check_basic_auth(req)) return ESP_OK;
@@ -657,7 +735,10 @@ static esp_err_t handle_storage_cfg(httpd_req_t *req)
     app_config_get(&cfg);
     event_log_add("CFG", "Storage mode: %s, idle=%um, wake=%um",
                   cfg.storage.enabled ? "ON" : "OFF", cfg.storage.idle_min, cfg.storage.wake_min);
-    httpd_resp_sendstr(req, "{\"ok\":true}");
+    char resp[96];
+    snprintf(resp, sizeof(resp), "{\"ok\":true,\"enabled\":%s,\"idle_min\":%u,\"wake_min\":%u}",
+             cfg.storage.enabled ? "true" : "false", cfg.storage.idle_min, cfg.storage.wake_min);
+    httpd_resp_sendstr(req, resp);
     return ESP_OK;
 }
 
@@ -687,16 +768,24 @@ static esp_err_t handle_ota(httpd_req_t *req)
     }
 
     uint8_t *buf = malloc(4096);
-    if (!buf) { esp_ota_abort(oh); httpd_resp_send_500(req); return ESP_OK; }
+    if (!buf) {
+        esp_ota_abort(oh);
+        bridge_state_lock(); bridge_state_ptr()->ota_in_progress = false; bridge_state_unlock();
+        httpd_resp_send_500(req);
+        return ESP_OK;
+    }
 
     int rem = req->content_len;
+    int timeouts = 0;
     while (rem > 0) {
         int r = httpd_req_recv(req, (char *)buf, rem > 4096 ? 4096 : rem);
         if (r <= 0) {
-            if (r == HTTPD_SOCK_ERR_TIMEOUT) continue;
+            /* Give up after 3 timeouts in a row so a stalled upload can't hold the server. */
+            if (r == HTTPD_SOCK_ERR_TIMEOUT && ++timeouts < 3) continue;
             err = ESP_FAIL;
             break;
         }
+        timeouts = 0;
         err = esp_ota_write(oh, buf, r);
         if (err != ESP_OK) break;
         rem -= r;
@@ -730,8 +819,17 @@ static esp_err_t handle_admin_pass(httpd_req_t *req)
     cJSON *j = read_json_body(req);
     if (!j) { httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Bad JSON"); return ESP_OK; }
     const char *np = cJSON_GetStringValue(cJSON_GetObjectItem(j, "password"));
-    if (np && strlen(np) >= 4) app_config_set_admin_pass(np);
+    if (!np || strlen(np) < 4) {
+        cJSON_Delete(j);
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Password must be at least 4 characters");
+        return ESP_OK;
+    }
+    esp_err_t err = app_config_set_admin_pass(np);
     cJSON_Delete(j);
+    if (err != ESP_OK) {
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Save failed");
+        return ESP_OK;
+    }
     httpd_resp_sendstr(req, "{\"ok\":true}");
     return ESP_OK;
 }
@@ -755,7 +853,8 @@ static const char INDEX_HTML[] =
 ".badge{display:inline-block;min-width:16px;padding:0 5px;margin-left:4px;border-radius:9px;background:#b83232;color:#fff;font-size:11px;line-height:17px}"
 ".tab{display:none}.tab.on{display:block}"
 "@media(max-width:420px){.tabs button{font-size:13px}input{max-width:100%;box-sizing:border-box}}"
-"</style></head><body><h1>Honda EU3200i &rarr; Victron GX</h1>"
+".ok{color:#7d7}"
+"</style></head><body><h1>Honda EU3200i &rarr; Victron GX</h1><div class=k id=fw_hdr></div>"
 "<nav class=tabs>"
 "<button id=tb_status class=on onclick=\"showTab('status')\">Status<span class=badge id=bd_alerts style=display:none></span></button>"
 "<button id=tb_maint onclick=\"showTab('maint')\">Maintenance<span class=badge id=bd_maint style='display:none;background:#b06a00'></span></button>"
@@ -781,18 +880,20 @@ static const char INDEX_HTML[] =
 "<input id=g_pwd placeholder='8-char BT code (00000000)'><input id=g_addr type=hidden value=0>"
 "<button onclick='blePair()'>Save &amp; Pair</button>"
 "<div style='margin-top:6px'><input id=g_retry_pwd placeholder='New BT code (blank = keep current)'>"
-"<button class=sec id=btn_retry onclick='bleRetry()'>Update Code &amp; Retry</button></div></div>"
+"<button class=sec id=btn_retry onclick='bleRetry()'>Update Code &amp; Retry</button></div>"
+"<div style='margin-top:6px'><button class=sec onclick='bleForget()'>Forget generator</button><span id=forget_msg></span></div></div>"
 "<div class=card><h2>WiFi Priority List</h2><div id=wifi_list></div>"
 "<input id=w_ssid placeholder='SSID'><input id=w_pass type=password placeholder='Password'>"
 "<button onclick='wifiAdd()'>Add / Update</button> "
 "<button class=sec onclick='wifiReconnect()'>Reconnect WiFi</button>"
 "<div class=k>Top = highest priority. Use the arrows to reorder.</div></div>"
 "<div class=card><h2>Storage Mode (Deep Sleep)</h2>"
+"<div>Storage mode: <b id=st_state>...</b></div>"
 "<label><input type=checkbox id=st_en> Enabled</label> "
 "No-Honda idle (min): <input id=st_idle type=number min=5 max=1440 style='width:70px'> "
 "Wake BLE scan (min): <input id=st_wake type=number min=1 max=60 style='width:60px'> "
-"<button onclick='saveStorage()'>Save</button><div class=k id=st_info></div></div>"
-"<div class=card><h2>Firmware OTA Update</h2>"
+"<button onclick='saveStorage()'>Save</button> <span id=st_save class=k></span><div class=k id=st_info></div></div>"
+"<div class=card><h2>Firmware OTA Update</h2><div class=k id=fw_info></div>"
 "<input id=ota_file type=file accept='.bin'><button onclick='doOta()'>Upload &amp; Flash</button>"
 "<div class=k id=ota_st></div></div>"
 "<div class=card><h2>Admin Password</h2><input id=a_pass type=password placeholder='New admin pass'>"
@@ -808,8 +909,10 @@ static const char INDEX_HTML[] =
 "function setBadge(id,n){var b=document.getElementById(id);b.textContent=n;b.style.display=n>0?'':'none';}"
 "async function api(p,b){var o=b?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)}:{};"
 "var r=await fetch(p,o);if(!r.ok)alert(await r.text());return r.ok?r.json():null;}"
-"var storageLoaded=false;var wifiNames=[];"
+"var storageLoaded=false;var wifiNames=[];var scanItems=[];"
+"function fwText(d){var f=d.firmware||{};return 'Firmware '+(f.version||'?')+' | built '+(f.built||'?')+' | '+(f.partition||'?')+' | '+(f.chip||'?')+' | '+(f.transport||'?');}"
 "async function refresh(){var d=await api('/api/status');if(!d)return;"
+"var fwt=fwText(d);document.getElementById('fw_hdr').textContent=fwt;document.getElementById('fw_info').textContent='Running: '+fwt;"
 "document.getElementById('st').innerHTML="
 "'<div><div class=k>Engine</div><div class=v>'+(d.engine_running?'RUNNING':'STOPPED')+'</div></div>'"
 "+'<div><div class=k>Power</div><div class=v>'+d.power_w+' W ('+d.voltage_v+'V / '+d.current_a.toFixed(1)+'A)</div></div>'"
@@ -824,16 +927,18 @@ static const char INDEX_HTML[] =
 "document.getElementById('oil').innerHTML='Since last change: <b>'+d.oil_since_h+' h</b> | Remaining: <b>'+d.oil_rem_h+' h</b> (interval '+d.oil_interval_h+' h)';"
 "if(!storageLoaded){document.getElementById('st_en').checked=d.storage.enabled;document.getElementById('st_idle').value=d.storage.idle_min;document.getElementById('st_wake').value=d.storage.wake_min;storageLoaded=true;}"
 "document.getElementById('st_info').textContent='No Honda seen for '+Math.floor(d.storage.no_honda_s/60)+' min (threshold '+d.storage.idle_min+' min)';"
-"document.getElementById('gen_info').innerHTML='Paired: <b>'+(d.paired_name||'None')+'</b> ('+(d.paired_mac||'-')+') '+(d.auth_locked?'<b style=color:#f66>AUTH LOCKED</b>':'');"
-"document.getElementById('scan_list').innerHTML=(d.scan_items||[]).map(function(x){return '<div>'+(x.name||'(no name)')+' '+x.mac+' ('+x.rssi+'dBm) <button class=sec onclick=\"pick(\\''+x.mac+'\\',\\''+x.name+'\\',\\''+x.addr_type+'\\')\">Use</button></div>';}).join('');"
+"var ss=document.getElementById('st_state');ss.textContent=d.storage.enabled?'ON':'OFF';ss.style.color=d.storage.enabled?'#7d7':'#f99';"
+"document.getElementById('gen_info').innerHTML='Paired: <b>'+eh(d.paired_name||'None')+'</b> ('+(d.paired_mac||'-')+') ';"
+"document.getElementById('scan_list').innerHTML=(d.scan_items||[]).map(function(x,i){scanItems[i]=x;return '<div>'+eh(x.name||'(no name)')+' '+x.mac+' ('+x.rssi+'dBm) <button class=sec onclick=\"pickScan('+i+')\">Use</button></div>';}).join('');"
 "function eh(s){return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/\"/g,'&quot;');}"
 "wifiNames=d.wifi_list||[];"
 "document.getElementById('wifi_list').innerHTML=wifiNames.map(function(s,i,a){return '<div>'+(i+1)+'. '+eh(s)+' <button class=sec '+(i==0?'disabled ':'')+'onclick=\"wifiMove('+i+',-1)\">&#8593;</button> <button class=sec '+(i==a.length-1?'disabled ':'')+'onclick=\"wifiMove('+i+',1)\">&#8595;</button> <button class=sec onclick=\"wifiDel('+i+')\">Remove</button></div>';}).join('');"
 "document.getElementById('btn_retry').disabled=!d.paired;"
 "var ev=await api('/api/events');if(ev)document.getElementById('evlog').textContent=ev.slice().reverse().map(function(e){return '['+e.ts+'] ['+e.tag+'] '+e.msg;}).join('\\n');}"
-"function pick(m,n,t){g_mac.value=m;g_name.value=n;g_addr.value=(t===undefined?0:t);}"
+"function pickScan(i){var x=scanItems[i]||{};g_mac.value=x.mac||'';g_name.value=x.name||'';g_addr.value=(x.addr_type===undefined?0:x.addr_type);}"
 "async function bleScan(){await api('/api/ble/scan',{});}"
 "async function blePair(){await api('/api/ble/pair',{mac:g_mac.value,name:g_name.value,password:g_pwd.value,addr_type:parseInt(g_addr.value)||0});refresh();}"
+"async function bleForget(){if(!confirm('Forget the generator, its Bluetooth code and all BLE bonds? The bridge will restart.'))return;var r=await api('/api/gen/forget',{});if(r&&r.ok){g_mac.value='';g_name.value='';g_pwd.value='';g_retry_pwd.value='';g_addr.value=0;document.getElementById('forget_msg').textContent='Forgotten. Bridge restarting...';setTimeout(function(){location.reload();},8000);}}"
 "async function bleRetry(){var p=g_retry_pwd.value;await api('/api/ble/password',p===''?{}:{password:p});g_retry_pwd.value='';refresh();}"
 "async function wifiAdd(){await api('/api/wifi/add',{ssid:w_ssid.value,password:w_pass.value});w_pass.value='';refresh();}"
 "async function wifiDel(i){await api('/api/wifi/del',{ssid:wifiNames[i]});refresh();}"
@@ -857,11 +962,16 @@ static const char INDEX_HTML[] =
 "async function setEco(on){if(confirm(on?'Turn Eco ON?':'Switch to Regular (Eco OFF)?')){await api('/api/eco',{eco:on});refresh();}}"
 "async function stopGen(){if(confirm('Send BLE stop to Honda generator?'))await api('/api/gen/stop',{});}"
 "async function oilReset(){await api('/api/oil/reset',{interval_h:parseInt(oil_iv.value)||100});refresh();}"
-"async function saveStorage(){await api('/api/storage',{enabled:st_en.checked,idle_min:parseInt(st_idle.value)||120,wake_min:parseInt(st_wake.value)||5});refresh();}"
+"async function saveStorage(){var m=document.getElementById('st_save');m.textContent='Saving...';m.style.color='';"
+"var r=await api('/api/storage',{enabled:st_en.checked,idle_min:parseInt(st_idle.value)||120,wake_min:parseInt(st_wake.value)||5});"
+"if(r&&r.ok){m.style.color='#7d7';m.textContent='Saved: storage mode '+(r.enabled?'ON':'OFF')+' (idle '+r.idle_min+' min, wake '+r.wake_min+' min)';storageLoaded=false;}"
+"else{m.style.color='#f99';m.textContent='Save failed';}refresh();}"
 "async function setPass(){await api('/api/admin/pass',{password:a_pass.value});a_pass.value='';}"
 "async function doOta(){var f=ota_file.files[0];if(!f){alert('Choose .bin');return;}"
-"ota_st.textContent='Uploading...';var r=await fetch('/api/ota',{method:'POST',body:f});"
-"ota_st.textContent=r.ok?'Flashed! Rebooting...':'Failed: '+await r.text();}"
+"ota_st.textContent='Uploading...';"
+"try{var r=await fetch('/api/ota',{method:'POST',body:f});"
+"ota_st.textContent=r.ok?'Flashed! Rebooting... Check the firmware version in the header after it comes back.':'Failed: '+await r.text();}"
+"catch(e){ota_st.textContent='Failed: connection lost during upload ('+(e&&e.message?e.message:'network error')+'). The firmware was not confirmed; check the event log and firmware version after reconnecting.';}}"
 "var t0='status';try{t0=(location.hash||'').slice(1)||localStorage.getItem('bridgeTab')||'status';}catch(e){}showTab(t0);refresh();setInterval(refresh,3000);</script></body></html>";
 
 static esp_err_t handle_index(httpd_req_t *req)
@@ -873,7 +983,7 @@ static esp_err_t handle_index(httpd_req_t *req)
 esp_err_t web_portal_start(void)
 {
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
-    cfg.max_uri_handlers = 24;
+    cfg.max_uri_handlers = 32;
     cfg.uri_match_fn = httpd_uri_match_wildcard;
     cfg.lru_purge_enable = true;
     cfg.max_open_sockets = 9;
@@ -885,25 +995,26 @@ esp_err_t web_portal_start(void)
     if (err != ESP_OK) return err;
 
     const httpd_uri_t uris[] = {
-        { "/", HTTP_GET, handle_index, NULL },
-        { "/api/status", HTTP_GET, handle_status, NULL },
-        { "/api/events", HTTP_GET, handle_events, NULL },
-        { "/api/can_debug", HTTP_GET, handle_can_debug, NULL },
-        { "/api/wifi/add", HTTP_POST, handle_wifi_add, NULL },
-        { "/api/wifi/del", HTTP_POST, handle_wifi_del, NULL },
-        { "/api/wifi/move", HTTP_POST, handle_wifi_move, NULL },
-        { "/api/wifi/reconnect", HTTP_POST, handle_wifi_reconnect, NULL },
-        { "/api/ble/password", HTTP_POST, handle_ble_password, NULL },
-        { "/api/ble/scan", HTTP_POST, handle_ble_scan, NULL },
-        { "/api/ble/pair", HTTP_POST, handle_ble_pair, NULL },
-        { "/api/gen/stop", HTTP_POST, handle_gen_stop, NULL },
-        { "/api/eco", HTTP_POST, handle_eco, NULL },
-        { "/api/maint", HTTP_GET, handle_maint, NULL },
-        { "/api/maint/reset", HTTP_POST, handle_maint_reset, NULL },
-        { "/api/oil/reset", HTTP_POST, handle_oil_reset, NULL },
-        { "/api/storage", HTTP_POST, handle_storage_cfg, NULL },
-        { "/api/ota", HTTP_POST, handle_ota, NULL },
-        { "/api/admin/pass", HTTP_POST, handle_admin_pass, NULL },
+        { "/", HTTP_GET, handle_index, NULL, false, false, NULL },
+        { "/api/status", HTTP_GET, handle_status, NULL, false, false, NULL },
+        { "/api/events", HTTP_GET, handle_events, NULL, false, false, NULL },
+        { "/api/can_debug", HTTP_GET, handle_can_debug, NULL, false, false, NULL },
+        { "/api/wifi/add", HTTP_POST, handle_wifi_add, NULL, false, false, NULL },
+        { "/api/wifi/del", HTTP_POST, handle_wifi_del, NULL, false, false, NULL },
+        { "/api/wifi/move", HTTP_POST, handle_wifi_move, NULL, false, false, NULL },
+        { "/api/wifi/reconnect", HTTP_POST, handle_wifi_reconnect, NULL, false, false, NULL },
+        { "/api/ble/password", HTTP_POST, handle_ble_password, NULL, false, false, NULL },
+        { "/api/ble/scan", HTTP_POST, handle_ble_scan, NULL, false, false, NULL },
+        { "/api/ble/pair", HTTP_POST, handle_ble_pair, NULL, false, false, NULL },
+        { "/api/gen/forget", HTTP_POST, handle_gen_forget, NULL, false, false, NULL },
+        { "/api/gen/stop", HTTP_POST, handle_gen_stop, NULL, false, false, NULL },
+        { "/api/eco", HTTP_POST, handle_eco, NULL, false, false, NULL },
+        { "/api/maint", HTTP_GET, handle_maint, NULL, false, false, NULL },
+        { "/api/maint/reset", HTTP_POST, handle_maint_reset, NULL, false, false, NULL },
+        { "/api/oil/reset", HTTP_POST, handle_oil_reset, NULL, false, false, NULL },
+        { "/api/storage", HTTP_POST, handle_storage_cfg, NULL, false, false, NULL },
+        { "/api/ota", HTTP_POST, handle_ota, NULL, false, false, NULL },
+        { "/api/admin/pass", HTTP_POST, handle_admin_pass, NULL, false, false, NULL },
     };
     for (size_t i = 0; i < sizeof(uris) / sizeof(uris[0]); i++) {
         httpd_register_uri_handler(srv, &uris[i]);

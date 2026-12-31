@@ -17,6 +17,8 @@
 #include "esp_event.h"
 #include "cJSON.h"
 #include "mdns.h"
+#include "sdkconfig.h"
+#include "lwip/sockets.h"
 
 #include "bridge_state.h"
 #include "event_log.h"
@@ -376,8 +378,38 @@ static void handle_switch_set(int id, bool on)
     notify_switch(1, eco);
 }
 
-/* Returns a response object, or NULL for notifications (no id). */
-static cJSON *rpc_dispatch(cJSON *req)
+static bool method_changes_state(const char *method)
+{
+    return !strcasecmp(method, "Switch.Set") || !strcasecmp(method, "Switch.SetConfig");
+}
+
+#if CONFIG_BRIDGE_NET_USB_NIC
+/* USB NIC builds: only the Cerbo on the USB subnet (172.25.25.0/24) may control. */
+static bool client_on_usb_subnet(httpd_req_t *http)
+{
+    struct sockaddr_storage ss;
+    socklen_t sl = sizeof(ss);
+    int fd = httpd_req_to_sockfd(http);
+    if (fd < 0 || getpeername(fd, (struct sockaddr *)&ss, &sl) != 0) return false;
+    uint32_t ip = 0; /* host order */
+    if (ss.ss_family == AF_INET) {
+        ip = ntohl(((struct sockaddr_in *)&ss)->sin_addr.s_addr);
+    } else if (ss.ss_family == AF_INET6) {
+        /* httpd listens on a dual-stack IPv6 socket: IPv4 peers are v4-mapped. */
+        const uint8_t *a = ((struct sockaddr_in6 *)&ss)->sin6_addr.s6_addr;
+        static const uint8_t mapped[12] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff };
+        if (memcmp(a, mapped, sizeof(mapped)) != 0) return false;
+        ip = ((uint32_t)a[12] << 24) | ((uint32_t)a[13] << 16) | ((uint32_t)a[14] << 8) | a[15];
+    } else {
+        return false;
+    }
+    return (ip & 0xFFFFFF00u) == ((172u << 24) | (25u << 16) | (25u << 8));
+}
+#endif
+
+/* Returns a response object, or NULL for notifications (no id).
+ * http: the HTTP request (peer address); get_form: Shelly HTTP GET /rpc/<Method> form. */
+static cJSON *rpc_dispatch(cJSON *req, httpd_req_t *http, bool get_form)
 {
     cJSON *id = cJSON_GetObjectItem(req, "id");
     cJSON *m = cJSON_GetObjectItem(req, "method");
@@ -385,6 +417,19 @@ static cJSON *rpc_dispatch(cJSON *req)
     if (!cJSON_IsString(m)) return rpc_error(id, RPC_ERR_BAD_REQ, "Missing method");
     const char *method = m->valuestring;
     if (!id) return NULL; /* notification */
+    (void)http;
+
+    if (method_changes_state(method)) {
+        if (get_form) {
+            return rpc_error(id, RPC_ERR_BAD_REQ, "Use POST or WebSocket for control");
+        }
+#if CONFIG_BRIDGE_NET_USB_NIC
+        if (!client_on_usb_subnet(http)) {
+            event_log_add("SHELLY", "Rejected %s from outside the USB subnet", method);
+            return rpc_error(id, RPC_ERR_BAD_REQ, "Control only allowed from the USB link");
+        }
+#endif
+    }
 
     if (!strcasecmp(method, "Shelly.GetDeviceInfo")) return rpc_result(id, device_info_json(false));
     if (!strcasecmp(method, "Shelly.GetStatus")) return rpc_result(id, full_status_json());
@@ -443,13 +488,13 @@ static cJSON *rpc_dispatch(cJSON *req)
     return rpc_error(id, RPC_ERR_NOT_FOUND, "No handler for method");
 }
 
-static char *rpc_handle_text(const char *txt)
+static char *rpc_handle_text(httpd_req_t *http, const char *txt)
 {
     cJSON *req = cJSON_Parse(txt);
     cJSON *resp;
     if (!req) resp = rpc_error(NULL, RPC_ERR_BAD_REQ, "Invalid JSON");
     else {
-        resp = rpc_dispatch(req);
+        resp = rpc_dispatch(req, http, false);
     }
     char *out = resp ? cJSON_PrintUnformatted(resp) : NULL;
     if (resp) cJSON_Delete(resp);
@@ -491,7 +536,7 @@ static esp_err_t handle_rpc_post(httpd_req_t *req)
         got += r;
     }
     buf[len] = '\0';
-    char *out = rpc_handle_text(buf);
+    char *out = rpc_handle_text(req, buf);
     free(buf);
     return send_json_str(req, out);
 }
@@ -527,7 +572,7 @@ static esp_err_t handle_rpc_get(httpd_req_t *req)
             cJSON_AddNumberToObject(params, "offset", atoi(v));
         }
     }
-    cJSON *resp = rpc_dispatch(frame);
+    cJSON *resp = rpc_dispatch(frame, req, true);
     cJSON_Delete(frame);
     /* HTTP GET form returns the bare result (or error object), like a Shelly. */
     cJSON *body = NULL;
@@ -609,7 +654,7 @@ static esp_err_t handle_ws(httpd_req_t *req)
     if (f.type != HTTPD_WS_TYPE_TEXT) { free(buf); return ESP_OK; }
 
     ws_track(fd);
-    char *out = rpc_handle_text((const char *)buf);
+    char *out = rpc_handle_text(req, (const char *)buf);
     free(buf);
     if (out) {
         httpd_ws_frame_t r = { .final = true, .type = HTTPD_WS_TYPE_TEXT, .payload = (uint8_t *)out, .len = strlen(out) };
@@ -620,8 +665,18 @@ static esp_err_t handle_ws(httpd_req_t *req)
 }
 
 
+#if CONFIG_BRIDGE_NET_USB_NIC
+#define NET_IFKEY   "USB_NIC"
+#define NET_NAME    "USB NIC"
+#else
+#define NET_IFKEY   "WIFI_STA_DEF"
+#define NET_NAME    "WiFi"
+#endif
+
 /* Predefined STA handling only enables mDNS on events after mdns_init(), so drive it
- * from the WiFi state: enable when connected, disable when disconnected. */
+ * from the WiFi state: enable when connected, disable when disconnected.
+ * On the USB NIC transport the custom netif is registered with mDNS and enabled
+ * once at start (bridge_state marks the link up). */
 static void mdns_sync_sta(void)
 {
     if (!s_mdns_ok) return;
@@ -629,13 +684,16 @@ static void mdns_sync_sta(void)
     bridge_state_snapshot(&bs);
     bool up = bs.wifi_connected && !bs.ap_mode;
     if (up == s_mdns_sta_up) return;
-    esp_netif_t *sta = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+    esp_netif_t *sta = esp_netif_get_handle_from_ifkey(NET_IFKEY);
     if (!sta) return;
     esp_err_t e = mdns_netif_action(sta, up ? MDNS_EVENT_ENABLE_IP4 : MDNS_EVENT_DISABLE_IP4);
     if (e == ESP_OK) s_mdns_sta_up = up;
-    if (!s_mdns_logged || e != ESP_OK) {
+    static int64_t last_log_ms = 0;
+    int64_t now_log_ms = esp_timer_get_time() / 1000;
+    if (!s_mdns_logged || (e != ESP_OK && now_log_ms - last_log_ms >= 60000)) {
         s_mdns_logged = true;
-        event_log_add("SHELLY", "mDNS %s on WiFi: %s", up ? "enable" : "disable", esp_err_to_name(e));
+        last_log_ms = now_log_ms;
+        event_log_add("SHELLY", "mDNS %s on %s: %s", up ? "enable" : "disable", NET_NAME, esp_err_to_name(e));
     }
 }
 
@@ -650,16 +708,24 @@ static void shelly_ip_event_handler(void *arg, esp_event_base_t base, int32_t id
     }
 }
 
+#if CONFIG_BRIDGE_NET_USB_NIC
+static void shelly_lease_event_handler(void *arg, esp_event_base_t base, int32_t id, void *data)
+{
+    (void)arg; (void)base; (void)id; (void)data;
+    s_mdns_reannounce = true;
+}
+#endif
+
 /* Re-announce _shelly._tcp after a WiFi reconnect so dbus-shelly rediscovers us
  * even if it gave up while we were offline. */
 static void mdns_reannounce_if_pending(void)
 {
     if (!s_mdns_reannounce || !s_mdns_ok || !s_mdns_sta_up) return;
-    esp_netif_t *sta = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+    esp_netif_t *sta = esp_netif_get_handle_from_ifkey(NET_IFKEY);
     if (!sta) return;
     s_mdns_reannounce = false;
     esp_err_t e = mdns_netif_action(sta, MDNS_EVENT_ANNOUNCE_IP4);
-    event_log_add("SHELLY", "mDNS re-announce after WiFi reconnect: %s", esp_err_to_name(e));
+    event_log_add("SHELLY", "mDNS re-announce after %s reconnect: %s", NET_NAME, esp_err_to_name(e));
 }
 
 /* ---------------------------------------------------------------- monitor */
@@ -724,7 +790,22 @@ esp_err_t shelly_rpc_init(void)
     if (!s_mtx) return ESP_ERR_NO_MEM;
     shelly_identity_init();
     esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, &shelly_ip_event_handler, NULL);
+#if CONFIG_BRIDGE_NET_USB_NIC
+    /* On the USB NIC the boot-time announce goes out before the GX has opened the
+     * link, so re-announce whenever our DHCP server leases the GX an address
+     * (boot, replug, GX reboot). */
+    esp_event_handler_register(IP_EVENT, IP_EVENT_AP_STAIPASSIGNED, &shelly_lease_event_handler, NULL);
+#endif
     mdns_start();
+#if CONFIG_BRIDGE_NET_USB_NIC
+    if (s_mdns_ok) {
+        esp_netif_t *usb = esp_netif_get_handle_from_ifkey(NET_IFKEY);
+        if (usb) {
+            esp_err_t re = mdns_register_netif(usb);
+            if (re != ESP_OK) ESP_LOGW(TAG, "mdns_register_netif(USB NIC) failed: %s", esp_err_to_name(re));
+        }
+    }
+#endif
     if (xTaskCreate(shelly_monitor_task, "shelly_mon", 4096, NULL, 3, NULL) != pdPASS) {
         ESP_LOGW(TAG, "monitor task create failed");
     }

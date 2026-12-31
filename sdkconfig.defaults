@@ -1,5 +1,5 @@
-# Target: ESP32-C6 (4MB flash)
-CONFIG_IDF_TARGET="esp32c6"
+# Shared defaults for ESP32-C6 and ESP32-S3 (4MB flash).
+# Target-specific settings live in sdkconfig.defaults.esp32c6 / sdkconfig.defaults.esp32s3.
 CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
 CONFIG_PARTITION_TABLE_CUSTOM=y
 CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
@@ -34,12 +34,7 @@ CONFIG_HTTPD_MAX_URI_LEN=512
 # Compiler optimization for size & speed
 CONFIG_COMPILER_OPTIMIZATION_SIZE=y
 
-# USB Serial/JTAG console (native USB on XIAO ESP32-C6 & SuperMini)
-CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
 CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
-
-# Board: ESP32-C6 SuperMini (Amazon)
-CONFIG_BRIDGE_BOARD_SUPERMINI_C6=y
 
 # Task stacks: app_config_t and scan buffers live on the stack
 CONFIG_ESP_MAIN_TASK_STACK_SIZE=6144

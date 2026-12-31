@@ -10,6 +10,11 @@ void honda_ble_request_stop(const char *source);
 void honda_ble_set_eco(bool on, const char *source);
 void honda_ble_start_ui_scan(void);
 void honda_ble_trigger_reconnect(void);
+/* Diagnostic: number of NimBLE bonds in NVS, and whether one exists for the
+ * configured generator (matched by MAC). Returns -1 if the store can't be read. */
+int honda_ble_forget(void);
+int honda_ble_bond_count(void);
+int honda_ble_gen_bond_present(const uint8_t mac[6], bool *ltk_present);
 
 /* CAN debug snapshot for GET /api/can_debug. Channel: 0=resp 1=can 2=err 3=unk */
 #define CAN_DEBUG_SLOTS       24

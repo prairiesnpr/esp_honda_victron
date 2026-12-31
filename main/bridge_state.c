@@ -21,10 +21,6 @@ void bridge_state_init(void)
     s_state.fuel_pct = cfg.gen.last_fuel_pct;
     /* 255 is the "no fuel data yet" default, not a real percentage */
     s_state.fuel_valid = (cfg.gen.last_fuel_pct <= 100);
-    if (cfg.gen.auth_locked) {
-        s_state.ble_state = BLE_ST_AUTH_LOCKED;
-        strlcpy(s_state.ble_detail, "Paused after 2 auth failures", sizeof(s_state.ble_detail));
-    }
     bridge_state_recompute_warnings();
 }
 

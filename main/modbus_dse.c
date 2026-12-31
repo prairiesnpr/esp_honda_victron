@@ -380,6 +380,7 @@ typedef struct {
     uint8_t rx[520];
     int rx_len;
     char peer[16];
+    int64_t last_active_us;
 } modbus_client_t;
 
 static void modbus_client_close(modbus_client_t *c)
@@ -450,17 +451,25 @@ static void modbus_tcp_task(void *arg)
                 setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &cnt, sizeof(cnt));
                 int nodelay = 1;
                 setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+                /* Don't let a client that stops reading block the server task in send(). */
+                struct timeval sndto = { .tv_sec = 2, .tv_usec = 0 };
+                setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &sndto, sizeof(sndto));
                 int slot = -1;
                 for (int i = 0; i < MAX_MODBUS_CLIENTS; i++) {
                     if (clients[i].fd < 0) { slot = i; break; }
                 }
                 if (slot < 0) {
+                    /* Evict the least recently active client, not blindly slot 0 (which may be the GX). */
                     slot = 0;
-                    event_log_add("MODBUS", "Client %s evicted (table full)", clients[0].peer);
-                    modbus_client_close(&clients[0]);
+                    for (int i = 1; i < MAX_MODBUS_CLIENTS; i++) {
+                        if (clients[i].last_active_us < clients[slot].last_active_us) slot = i;
+                    }
+                    event_log_add("MODBUS", "Client %s evicted (table full)", clients[slot].peer);
+                    modbus_client_close(&clients[slot]);
                 }
                 clients[slot].fd = fd;
                 clients[slot].rx_len = 0;
+                clients[slot].last_active_us = esp_timer_get_time();
                 strlcpy(clients[slot].peer, peer, sizeof(clients[slot].peer));
                 event_log_add("MODBUS", "Client %s connected", peer);
             }
@@ -489,6 +498,7 @@ static void modbus_tcp_task(void *arg)
                 continue;
             }
             c->rx_len += n;
+            c->last_active_us = esp_timer_get_time();
 
             while (c->rx_len >= 6) {
                 uint16_t mbap_len = ((uint16_t)c->rx[4] << 8) | c->rx[5];
@@ -505,7 +515,8 @@ static void modbus_tcp_task(void *arg)
                     int sent = 0;
                     while (sent < tlen) {
                         int w = send(c->fd, tx + sent, tlen - sent, 0);
-                        if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) continue;
+                        if (w < 0 && errno == EINTR) continue;
+                        /* EAGAIN/EWOULDBLOCK here means SO_SNDTIMEO expired: drop the client. */
                         if (w <= 0) break;
                         sent += w;
                     }
